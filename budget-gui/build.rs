@@ -241,7 +241,7 @@ fn source_inputs(root: &Path) -> io::Result<Vec<PathBuf>> {
         ("budget-mobile/tests", &["mjs"][..]),
         ("vendor/webbrowser/src", &["rs"][..]),
         ("scripts", &["ps1"][..]),
-        ("installer", &["nsi", "ps1"][..]),
+        ("installer", &["nsi", "ps1", "bmp"][..]),
     ] {
         collect_inputs(root, Path::new(directory), extensions, &mut files)?;
     }
@@ -647,6 +647,7 @@ mod tests {
         fixture.write("budget-gui/assets/new/icon.svg", b"asset");
         fixture.write("installer/budget.nsi", b"installer script");
         fixture.write("installer/build-installer.ps1", b"installer wrapper");
+        fixture.write("installer/art/wizard.bmp", b"installer artwork");
         for path in [
             "target/generated.rs",
             "budget-gui/target/generated.rs",
@@ -714,6 +715,7 @@ mod tests {
             "vendor/webbrowser/src/lib.rs",
             "installer/budget.nsi",
             "installer/build-installer.ps1",
+            "installer/art/wizard.bmp",
         ] {
             assert!(
                 paths.iter().any(|path| path == expected),
@@ -722,7 +724,7 @@ mod tests {
         }
         assert_eq!(
             paths.len(),
-            43,
+            44,
             "unexpected generated or local input: {paths:?}"
         );
         assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));

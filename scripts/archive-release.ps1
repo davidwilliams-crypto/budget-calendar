@@ -131,7 +131,7 @@ function Get-SourceFiles {
         @{ Directory = 'budget-mobile/tests'; Extensions = @('.mjs') },
         @{ Directory = 'vendor/webbrowser/src'; Extensions = @('.rs') },
         @{ Directory = 'scripts'; Extensions = @('.ps1') },
-        @{ Directory = 'installer'; Extensions = @('.nsi', '.ps1') }
+        @{ Directory = 'installer'; Extensions = @('.nsi', '.ps1', '.bmp') }
     )) {
         $directory = Assert-InRepository (Join-Path $repository $rule.Directory)
         Assert-NoReparsePoint $directory

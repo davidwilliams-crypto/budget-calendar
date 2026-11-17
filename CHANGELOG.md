@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.11.2] - 2026-11-17
+
+A new look from the Framer Remix design system, in the app and in the installer.
+
+- **New palette:** the window is true black in the dark theme and white in the light one, with grey steps for cards, hovers and past days. Text is pure white or black, and secondary text is a neutral grey instead of slate blue.
+- **One blue, one lime:** **New payment** and the other main buttons are black on electric blue and turn white (dark theme) or black (light theme) under the pointer. Today is marked in lime, with a black day number. Links, focus rings and selection use the same blue, in a darker shade on white so it stays readable.
+- **Softer shapes:** cards and dialogs have rounder 18 px corners, buttons 8 px and fields 10 px. Fields and switches have a clearer grey outline.
+- **Custom colours still win:** a `.budgetrc` that sets its own colours keeps them, as before.
+- **Installer:** setup is now white on black, with new artwork of the month grid and today in lime. If Budget Calendar is already installed, setup says **Update Budget Calendar**, names the old and new versions, keeps the existing folder and skips the folder page. Headings are in sentence case.
+
 ## [0.11.1] - 2026-11-04
 
 A polish pass: the monthly chores take fewer clicks, searches answer "how much?", and a first budget starts from your real balance.

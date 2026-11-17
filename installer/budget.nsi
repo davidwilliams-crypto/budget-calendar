@@ -45,28 +45,137 @@ VIAddVersionKey "FileDescription" "${APPNAME} Setup"
 VIAddVersionKey "CompanyName" "${PUBLISHER}"
 VIAddVersionKey "LegalCopyright" "${PUBLISHER}"
 
-; Pages: welcome, folder, install, finish (with "Start Budget Calendar" and "Desktop shortcut" ticked).
+; Pages: welcome, folder (first install only), install, finish (with "Start Budget Calendar" and "Desktop
+; shortcut" ticked). An existing installation is updated in place: the welcome page says so and the folder
+; page is skipped.
 !define MUI_ICON "${ICON_PAYLOAD}"
 !define MUI_UNICON "${ICON_PAYLOAD}"
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TITLE "Welcome to ${APPNAME}"
-!define MUI_WELCOMEPAGE_TEXT "This will install ${APPNAME} ${VERSION} for your Windows account. No administrator password is needed.$\r$\n$\r$\nYour budgets stay as files on this PC. Nothing is sent anywhere unless you choose to share a budget.$\r$\n$\r$\nClick Next to continue."
-!define MUI_FINISHPAGE_TITLE "${APPNAME} is installed"
-!define MUI_FINISHPAGE_TEXT "You can start it any time from the Start menu."
+
+; Framer Remix: white type on true black, the wizard artwork on the welcome and finish pages.
+!define DARK_BG "000000"
+!define DARK_TEXT "FFFFFF"
+!define MUI_BGCOLOR "${DARK_BG}"
+!define MUI_TEXTCOLOR "${DARK_TEXT}"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "art\wizard.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "art\wizard.bmp"
+!define MUI_CUSTOMFUNCTION_GUIINIT DarkWindow
+!define MUI_CUSTOMFUNCTION_UNGUIINIT un.DarkWindow
+
+Var PreviousVersion
+Var WelcomeTitle
+Var WelcomeText
+Var FinishTitle
+Var ProgressTitle
+
+!define MUI_WELCOMEPAGE_TITLE "$WelcomeTitle"
+!define MUI_WELCOMEPAGE_TEXT "$WelcomeText"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW WelcomeShow
+!insertmacro MUI_PAGE_WELCOME
+
+!define MUI_PAGE_HEADER_TEXT "Choose a folder"
+!define MUI_PAGE_HEADER_SUBTEXT "${APPNAME} is installed for your account only."
+!define MUI_DIRECTORYPAGE_TEXT_TOP "${APPNAME} goes in the folder below. To use a different one, click Browse. Click Install to start."
+!define MUI_DIRECTORYPAGE_TEXT_DESTINATION "Install folder"
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipFolderOnUpdate
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW DarkPage
+!insertmacro MUI_PAGE_DIRECTORY
+
+!define MUI_PAGE_HEADER_TEXT "$ProgressTitle"
+!define MUI_PAGE_HEADER_SUBTEXT "This takes a few seconds."
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW DarkPage
+!insertmacro MUI_PAGE_INSTFILES
+
+!define MUI_FINISHPAGE_TITLE "$FinishTitle"
+!define MUI_FINISHPAGE_TEXT "Your budgets are where you left them. Start ${APPNAME} any time from the Start menu."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Start ${APPNAME} now"
 ; The "show readme" checkbox is reused for the optional desktop shortcut.
 !define MUI_FINISHPAGE_SHOWREADME ""
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "Put a shortcut on my desktop"
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
-
-!insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_DIRECTORY
-!insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishShow
 !insertmacro MUI_PAGE_FINISH
+
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.DarkPage
 !insertmacro MUI_UNPAGE_CONFIRM
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.DarkPage
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+  ; An existing per-user installation is updated in place.
+  ReadRegStr $PreviousVersion HKCU "${UNINST_KEY}" "DisplayVersion"
+  ${If} $PreviousVersion == ""
+    StrCpy $WelcomeTitle "Install ${APPNAME}"
+    StrCpy $WelcomeText "This installs ${APPNAME} ${VERSION} for your Windows account. You don't need an administrator password.$\r$\n$\r$\nYour budgets stay as files on this PC. Nothing is sent anywhere unless you choose to share a budget.$\r$\n$\r$\nClick Next to continue."
+    StrCpy $FinishTitle "${APPNAME} is installed"
+    StrCpy $ProgressTitle "Installing ${APPNAME}"
+  ${Else}
+    StrCpy $WelcomeTitle "Update ${APPNAME}"
+    StrCpy $WelcomeText "This updates ${APPNAME} from $PreviousVersion to ${VERSION}, in the same folder as before.$\r$\n$\r$\nYour budgets, backups and settings are not touched. If ${APPNAME} is open, save your work and close it first.$\r$\n$\r$\nClick Update to continue."
+    StrCpy $FinishTitle "${APPNAME} is up to date"
+    StrCpy $ProgressTitle "Updating ${APPNAME}"
+  ${EndIf}
+FunctionEnd
+
+; Colour every static and edit control of a dialog: white type on black. Native buttons keep their own look.
+!macro DARKEN_CHILDREN PARENT
+  StrCpy $R1 0
+  ${Do}
+    FindWindow $R1 "" "" ${PARENT} $R1
+    ${If} $R1 == 0
+      ${Break}
+    ${EndIf}
+    SetCtlColors $R1 "${DARK_TEXT}" "${DARK_BG}"
+  ${Loop}
+!macroend
+
+; Themed group boxes and check boxes ignore the text colour and would draw black on black; without a theme
+; they take it.
+!macro UNTHEME HWND
+  System::Call 'uxtheme::SetWindowTheme(p ${HWND}, w " ", w " ")'
+!macroend
+
+!macro DARK_FUNCTIONS PREFIX
+  Function ${PREFIX}DarkWindow
+    SetCtlColors $HWNDPARENT "${DARK_TEXT}" "${DARK_BG}"
+    !insertmacro DARKEN_CHILDREN $HWNDPARENT
+  FunctionEnd
+
+  Function ${PREFIX}DarkPage
+    FindWindow $R0 "#32770" "" $HWNDPARENT
+    SetCtlColors $R0 "${DARK_TEXT}" "${DARK_BG}"
+    !insertmacro DARKEN_CHILDREN $R0
+    ; The directory page's "Destination folder" group box.
+    GetDlgItem $R2 $R0 1020
+    ${If} $R2 != 0
+      !insertmacro UNTHEME $R2
+    ${EndIf}
+  FunctionEnd
+!macroend
+!insertmacro DARK_FUNCTIONS ""
+!insertmacro DARK_FUNCTIONS "un."
+
+Function WelcomeShow
+  ${If} $PreviousVersion != ""
+    GetDlgItem $R0 $HWNDPARENT 1
+    SendMessage $R0 ${WM_SETTEXT} 0 "STR:&Update"
+  ${EndIf}
+FunctionEnd
+
+Function SkipFolderOnUpdate
+  ${If} $PreviousVersion != ""
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function FinishShow
+  !insertmacro UNTHEME $mui.FinishPage.Run
+  !insertmacro UNTHEME $mui.FinishPage.ShowReadme
+  SetCtlColors $mui.FinishPage.Run "${DARK_TEXT}" "${DARK_BG}"
+  SetCtlColors $mui.FinishPage.ShowReadme "${DARK_TEXT}" "${DARK_BG}"
+FunctionEnd
 
 ; Replacing or removing the program while it runs would fail part-way. An open executable cannot be opened
 ; for writing, so ask the person to close it (their open budget and unsaved work stay theirs to save).

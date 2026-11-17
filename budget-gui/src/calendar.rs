@@ -152,7 +152,10 @@ fn pill_colors(t: &Tokens, color: Color32) -> (Color32, Color32) {
 }
 
 /// The today marker's (fill, day number): the user's today colour with a readable foreground derived from it.
-fn today_pill_colors(t: &Tokens) -> (Color32, Color32) { (t.today, theme::on(t.today)) }
+/// The stock lime marker takes pure black (Framer Remix `on-highlight`); a custom colour gets derived ink.
+fn today_pill_colors(t: &Tokens) -> (Color32, Color32) {
+    (t.today, if t.today == theme::HIGHLIGHT { theme::pure_ink(t.today) } else { theme::on(t.today) })
+}
 
 /// A balance strip's (background, ink). A repeated balance recedes to faint ink; the strip of a day whose
 /// balance moved reads in full ink. The labelled strips (Max, Min, Low) carry their own pair.
@@ -202,7 +205,8 @@ fn cell_fill(t: &Tokens, cell: &CellData, hovered: bool, grace: bool, today: i32
     if !cell.in_month { t.other_month }
     else if hovered { t.surface_hover }
     else if grace { tint(t.surface, t.important, if t.dark { 0.22 } else { 0.16 }) }
-    else if cell.is_today { tint(t.surface, t.today, if t.dark { 0.12 } else { 0.07 }) }
+    // The stock lime is so bright that a 12% wash reads as olive on black: a faint wash, with the pill and top bar doing the marking.
+    else if cell.is_today { tint(t.surface, t.today, if t.today == theme::HIGHLIGHT { if t.dark { 0.05 } else { 0.10 } } else if t.dark { 0.12 } else { 0.07 }) }
     else if cell.weekend && !t.custom_cells { t.weekend }
     else if cell.date < today { t.past }
     else { t.future }
@@ -976,7 +980,7 @@ mod tests {
             let (name, name_clip) = shapes.iter().find(|(s, _)| s.galley.job.text == "Payment name 0").unwrap();
             let (amount, amount_clip) = shapes.iter().find(|(s, _)| s.galley.job.text == value).unwrap();
             assert!(!amount.galley.elided, "{value} should remain complete at {width}px with space for the name");
-            assert!(name_clip.width() >= 40.0 && name_clip.max.x <= amount_clip.min.x);
+            assert!(name_clip.width() >= 40.0 && name_clip.max.x <= amount_clip.min.x, "{value} at {width}px: name {name_clip:?}, amount {amount_clip:?}");
             assert!(name.galley.job.sections[0].format.font_id.size >= 14.0);
         }
     }

@@ -481,6 +481,8 @@ function New-InstallerFixture([string]$Name) {
     Invoke-Archive $root
     Copy-Item -LiteralPath (Join-Path $repository 'installer/build-installer.ps1') -Destination (Join-Path $root 'installer/build-installer.ps1') -Force
     Copy-Item -LiteralPath (Join-Path $repository 'installer/budget.nsi') -Destination (Join-Path $root 'installer/budget.nsi') -Force
+    # The welcome and finish pages' artwork, which the script compiles in.
+    Copy-Item -LiteralPath (Join-Path $repository 'installer/art') -Destination (Join-Path $root 'installer') -Recurse -Force
     Write-Text (Join-Path $root 'reference/sample.bgt') 'fixture sample budget, generated for tests'
     return $root
 }
