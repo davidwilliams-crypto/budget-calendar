@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.12.0] - 2026-11-27
+
+- The mobile calendar has previous and next month controls and a readable closing balance for the selected day. Wider screens also show balances throughout the month grid.
+- Today groups upcoming entries by date. Tap the 31-day low to inspect that day or add an entry beside the list. Routine sync status now sits beside the household name.
+- The entry editor starts with the date being edited and the scope of the change. One-time entries open a shorter form, and recurring schedules appear when selected.
+
 ## [0.11.2] - 2026-11-17
 
 A new look from the Framer Remix design system, in the app and in the installer.

@@ -7,15 +7,35 @@ export function lastWeekdayLabel(value){return `Last ${new Intl.DateTimeFormat('
 export function bindEditorScope(form){
  const scope=form.elements.namedItem('scope'),date=form.elements.namedItem('date'),period=form.elements.namedItem('freq_type'),every=form.elements.namedItem('frequency'),flag=form.elements.namedItem('flag');
  const seriesFields=['description','category','date','repeat','frequency','freq_type','end_mode','end_date','n_pays','loan_amount','grace_period_days','disabled','bit-1','bit-2','bit-4','bit-8','bit-256'];
- const update=()=>{const occurrence=scope?.value==='one';for(const name of seriesFields){const field=form.elements.namedItem(name);if(field)field.disabled=occurrence}if(flag)flag.disabled=!occurrence;const label=lastWeekdayLabel(date.value&&date.value!==date.defaultValue?date.value:form.dataset.start);period.querySelector('option[value=L]').textContent=label;const ignored=period.value==='W';every.closest('label').hidden=ignored;if(ignored)every.disabled=true;const repeat=form.querySelector('[data-repeat-hint]');if(repeat)repeat.textContent=period.value==='L'?`The first date moves to the last ${label.split(' ')[1]} of its month.`:ignored?'Keeps the same week of the month, such as the second Tuesday.':'';const hint=form.querySelector('[data-scope-hint]');if(hint)hint.textContent=occurrence?'Only amount, note and paid status change, for this date alone. Choose another option to change description, category, date or how it repeats.':'Series settings can be changed. Paid status belongs to one date, so it stays as it is. Later dates continue as a new entry; whole-series changes apply to every date.'};
- for(const field of [scope,period,date])field?.addEventListener('change',update);update();
+ const repeat=form.elements.namedItem('repeat'),schedule=form.querySelector('[data-recurrence]');
+ const update=()=>{
+  const occurrence=scope?.value==='one',recurring=repeat.value==='repeat';
+  for(const name of seriesFields)form.elements.namedItem(name).disabled=occurrence;
+  for(const section of form.querySelectorAll('[data-series-fields]'))section.hidden=occurrence;
+  if(flag){
+   flag.disabled=!occurrence;
+   form.querySelector('[data-occurrence-fields]').hidden=!occurrence;
+  }
+  schedule.hidden=!recurring;
+  schedule.disabled=!recurring||occurrence;
+  const label=lastWeekdayLabel(date.value&&date.value!==date.defaultValue?date.value:form.dataset.start);
+  period.querySelector('option[value=L]').textContent=label;
+  const ignored=period.value==='W';
+  every.closest('label').hidden=ignored;
+  every.disabled=occurrence||ignored;
+  form.querySelector('[data-repeat-hint]').textContent=period.value==='L'?`The first date moves to the last ${label.split(' ')[1]} of its month.`:ignored?'Keeps the same week of the month, such as the second Tuesday.':'';
+  const hint=form.querySelector('[data-scope-hint]');
+  if(hint)hint.textContent=occurrence?'Amount, paid status and note apply to this date.':scope.value==='future'?'Earlier dates keep their schedule.':'Changes apply to past and future dates.';
+ };
+ for(const field of [scope,repeat,period,date])field?.addEventListener('change',update);
+ update();
 }
 // An untouched amount box means the series amount stays, whatever this one date shows. Typing in it, even the same figure, sets it.
 export function seriesAmount(entered,shown,original,typed=false){if(original===undefined||typed||Math.abs(entered)!==Math.abs(shown))return entered;return Math.sign(entered)===Math.sign(shown)?original:-original}
 export function paymentCommand(data,{id,original={},shown,date,typed}){
- const record=id!=null,entered=Number(data.get('amount'))*(data.get('kind')==='expense'?-1:1),when=dateNumber(data.get('date')||dateInput(date)),scope=data.get('scope'),note=data.get('note').trim(),once=data.get('repeat')==='once',mode=once?48:Number(data.get('end_mode')),period=data.get('freq_type'),typedEvery=data.get('frequency');
+ const record=id!=null,entered=Number(data.get('amount'))*(data.get('kind')==='expense'?-1:1),when=dateNumber(data.get('date')||dateInput(date)),scope=data.get('scope'),note=data.get('note').trim(),once=data.get('repeat')==='once',mode=once?48:Number(data.get('end_mode')),period=data.get('freq_type')??original.freq_type??'m',typedEvery=data.get('frequency');
  let flags=(original.flags||0)&~(240|1|2|4|8|256);for(const bit of [1,2,4,8,256])if(data.has(`bit-${bit}`))flags|=bit;flags|=mode;
- const payment={...original,amount:seriesAmount(entered,shown,original.amount,typed),description:data.get('description').trim(),start_date:record&&when===date?original.start_date:when,frequency:typedEvery===null?(original.freq_type===period?original.frequency:1):Number(typedEvery),freq_type:period,flags,n_pays:once?1:Number(data.get('n_pays')),end_date:dateNumber(data.get('end_date')),category:data.get('category').trim()||null,loan_amount:Number(data.get('loan_amount')),grace_period_days:Number(data.get('grace_period_days')),disabled:data.has('disabled'),flag_value:original.flag_value||'^'};
+ const payment={...original,amount:seriesAmount(entered,shown,original.amount,typed),description:data.get('description').trim(),start_date:record&&when===date?original.start_date:when,frequency:typedEvery===null?(original.freq_type===period?original.frequency:1):Number(typedEvery),freq_type:period,flags,n_pays:once?1:Number(data.get('n_pays')),end_date:dateNumber(data.get('end_date')||dateInput(original.end_date||when)),category:data.get('category').trim()||null,loan_amount:Number(data.get('loan_amount')??original.loan_amount??0),grace_period_days:Number(data.get('grace_period_days')??original.grace_period_days??0),disabled:data.has('disabled'),flag_value:original.flag_value||'^'};
  if(note)payment.note=[...(original.note||[]).filter(n=>n.date!==when),{date:when,note}];else if(record)payment.note=(original.note||[]).filter(n=>n.date!==when);
  const command={type:'put_payment',payment};if(record){command.id=id;if(scope==='future')command.from=date}return command;
 }
