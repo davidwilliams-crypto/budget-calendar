@@ -332,14 +332,14 @@ pub fn show(ui: &mut Ui, view: &MonthView, t: &Tokens, sunday_first: bool, today
         let resp = pointer_only(ui, rect, ui.id().with(("cell", cell.date)));
         if cell.in_month && !dragging {
             resp.context_menu(|ui| {
-                if ui.button("Add payment on this date").clicked() { clicked = Some(Action::Add(cell.date)); ui.close_menu(); }
-                if ui.button("View transactions").clicked() { clicked = Some(Action::Day(cell.date)); ui.close_menu(); }
+                if ui.button("Add payment on this date").clicked() { clicked = Some(Action::Add(cell.date)); ui.close(); }
+                if ui.button("View transactions").clicked() { clicked = Some(Action::Day(cell.date)); ui.close(); }
                 if !cell.restorable.is_empty() {
                     ui.separator();
                     for (id, desc) in &cell.restorable {
                         let item = ui.add_enabled(!filtered, egui::Button::new(format!("Restore '{desc}'")))
                             .on_disabled_hover_text("Clear the search filter to restore transactions.");
-                        if item.clicked() { clicked = Some(Action::Restore { id: *id, date: cell.date }); ui.close_menu(); }
+                        if item.clicked() { clicked = Some(Action::Restore { id: *id, date: cell.date }); ui.close(); }
                     }
                 }
             });
@@ -524,7 +524,7 @@ fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, t: &Tokens
             if b.adjusted { format!(", adjusted by {}", money(b.adjustment, true)) } else { String::new() })));
         if !egui::DragAndDrop::has_payload_of_type::<DraggedTransaction>(ui.ctx()) {
             sresp.context_menu(|ui| {
-                if ui.button("Edit balance").clicked() { clicked = Some(Action::EditBalance(cell.date)); ui.close_menu(); }
+                if ui.button("Edit balance").clicked() { clicked = Some(Action::EditBalance(cell.date)); ui.close(); }
             });
         }
         if sresp.hovered() {
@@ -584,14 +584,14 @@ fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill:
     // A right-click during a transaction drag cancels the drag (egui ends it on any release); it must not
     // also open the menu of whatever row lies under the pointer.
     if !egui::DragAndDrop::has_payload_of_type::<DraggedTransaction>(ui.ctx()) { resp.context_menu(|ui| {
-        if ui.button("Edit transaction (this date)").clicked() { action = Some(Action::EditTransaction { id:row.payment_id, date:row.date, amount:row.value }); ui.close_menu(); }
+        if ui.button("Edit transaction (this date)").clicked() { action = Some(Action::EditTransaction { id:row.payment_id, date:row.date, amount:row.value }); ui.close(); }
         let (label, flag) = paid_toggle(row.flag);
-        if ui.button(label).clicked() { action = Some(Action::SetFlag { id:row.payment_id, date:row.date, amount:row.value, flag }); ui.close_menu(); }
-        if ui.button("Edit whole payment").clicked() { action = Some(Action::EditPaymentFrom { id:row.payment_id, date:row.date }); ui.close_menu(); }
-        if ui.button("Filter this payment").clicked() { action = Some(Action::Filter(row.filter.clone())); ui.close_menu(); }
+        if ui.button(label).clicked() { action = Some(Action::SetFlag { id:row.payment_id, date:row.date, amount:row.value, flag }); ui.close(); }
+        if ui.button("Edit whole payment").clicked() { action = Some(Action::EditPaymentFrom { id:row.payment_id, date:row.date }); ui.close(); }
+        if ui.button("Filter this payment").clicked() { action = Some(Action::Filter(row.filter.clone())); ui.close(); }
         ui.separator();
-        if ui.button("Delete transaction (this date)").clicked() { action = Some(Action::DeleteTransaction { id:row.payment_id, date:row.date }); ui.close_menu(); }
-        if ui.button("Delete whole payment").clicked() { action = Some(Action::DeletePayment(row.payment_id)); ui.close_menu(); }
+        if ui.button("Delete transaction (this date)").clicked() { action = Some(Action::DeleteTransaction { id:row.payment_id, date:row.date }); ui.close(); }
+        if ui.button("Delete whole payment").clicked() { action = Some(Action::DeletePayment(row.payment_id)); ui.close(); }
     }); }
     let hovered = resp.hovered();
     let focused = resp.has_focus();
@@ -648,7 +648,7 @@ fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill:
     amount_font.size = 13.0;
     let amount_w = amount_width(p.layout_no_wrap(row.amount.clone(), amount_font.clone(), amount_col).size().x, text_width);
     let amount_rect = Rect::from_min_max(Pos2::new(right - amount_w, rr.min.y), Pos2::new(right, rr.max.y));
-    let name_rect = Rect::from_min_max(Pos2::new(x0, rr.min.y), Pos2::new((amount_rect.min.x - 5.0).max(x0), rr.max.y));
+    let name_rect = Rect::from_min_max(Pos2::new(x0, rr.min.y), Pos2::new((amount_rect.min.x - 4.0).max(x0), rr.max.y));
     let name_font = egui::TextStyle::Body.resolve(ui.style());
     truncated_line(&p.with_clip_rect(name_rect), Pos2::new(x0, name_y), &row.text, name_font,
         text_col, name_rect.width(), Some(rr.height()));
@@ -665,7 +665,7 @@ fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill:
         // and egui hides a widget from hit-testing when a widget on a higher layer fully contains it:
         // the row would lose its hover and its clicks while its own card is showing.
         let pointer = ui.ctx().pointer_latest_pos().unwrap_or(rr.left_bottom());
-        let screen = ui.ctx().screen_rect();
+        let screen = ui.ctx().content_rect();
         let (left_of, above) = (pointer.x + 12.0 + CARD_ROOM.x > screen.right(), pointer.y + 12.0 + CARD_ROOM.y > screen.bottom());
         let pivot = match (left_of, above) {
             (false, false) => Align2::LEFT_TOP, (true, false) => Align2::RIGHT_TOP,
@@ -735,7 +735,7 @@ fn draw_drag_preview(ui: &Ui, payload: &DraggedTransaction, view: &MonthView, t:
         .or_else(|| view.cells.iter().flat_map(|c| &c.rows).find(|r| r.payment_id == payload.id && r.date == payload.date).map(|r| r.text.clone()))
         .unwrap_or_else(|| "Move transaction".into());
     let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("calendar-transaction-drag")));
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let size = Vec2::new(230.0_f32.min(screen.width()), 53.0_f32.min(screen.height()));
     let min = (pointer + Vec2::new(14.0, 16.0)).min(screen.max - size).max(screen.min);
     let rect = Rect::from_min_size(min, size);
@@ -1357,7 +1357,7 @@ mod tests {
         for pressed in [true, false] { frame(&ctx, &t, &view, size, vec![secondary(other, pressed)]); }
         let (output, _) = frame(&ctx, &t, &view, size, Vec::new());
         assert!(!text_shapes(&output).iter().any(|(s, _)| s.galley.job.text == "Edit transaction (this date)"));
-        assert!(!ctx.memory(|m| m.any_popup_open()));
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 
     #[test]

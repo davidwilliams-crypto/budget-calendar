@@ -366,7 +366,8 @@ mod tests {
     /// Every kind of edit, applied the way the window applies it.
     #[test]
     fn each_kind_of_edit_undoes_and_redoes_exactly_and_is_named() {
-        let edits: [(&str, fn(&mut App)); 7] = [
+        type Edit = (&'static str, fn(&mut App));
+        let edits: [Edit; 7] = [
             ("add New bill", |app| { let mut p = Payment::new(20261020); p.description = "New bill".into(); p.amount = -5.0; app.apply_payment_edit(Box::new(p), None, None); }),
             ("edit Fixture payment", |app| { let i = id(app); let mut p = app.db.as_ref().unwrap().payments[0].clone(); p.amount = -44.0; app.apply_payment_edit(Box::new(p), Some(i), None); }),
             ("edit Fixture payment", |app| { let i = id(app); app.apply_transaction_edit(i, 20261027, -30.0, "", FLAG_NONE, TransactionScope::Occurrence); }),

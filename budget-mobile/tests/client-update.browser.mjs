@@ -5,19 +5,20 @@ import {pathToFileURL,fileURLToPath} from 'node:url';
 import {resolve,join} from 'node:path';
 import {cp,mkdir,readFile,writeFile} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
-import {createBudgetServer} from '../server/server.mjs';
+import {createBrowserService} from './browser-fixture.mjs';
 const {chromium}=await import(process.env.PLAYWRIGHT_MODULE_PATH?pathToFileURL(process.env.PLAYWRIGHT_MODULE_PATH).href:'playwright');
-const repository=fileURLToPath(new URL('../../',import.meta.url)),origin='http://127.0.0.1:8797',fixture=resolve(repository,`target/client-update-${Date.now()}`),publicDir=join(fixture,'public'),data=join(fixture,'data'),token='fixture-update-token-not-real-123456';
+const repository=fileURLToPath(new URL('../../',import.meta.url)),fixture=resolve(repository,`target/client-update-${Date.now()}`),publicDir=join(fixture,'public'),data=join(fixture,'data'),token='fixture-update-token-not-real-123456';
 await mkdir(data,{recursive:true});await cp(resolve(repository,'budget-mobile/public'),publicDir,{recursive:true});
 const stamp=()=>execFileSync('powershell',['-NoProfile','-ExecutionPolicy','Bypass','-File',resolve(repository,'scripts/stamp-mobile-worker.ps1'),'-PublicDirectory',publicDir],{encoding:'utf8'}).trim();
 stamp();
-const service=createBudgetServer({dataDir:data,publicDir,publicOrigin:origin,development:true,setupToken:token});await new Promise(done=>service.server.listen(8797,'127.0.0.1',done));
+const service=await createBrowserService({dataDir:data,publicDir,setupToken:token});const {origin}=service;
 let browser;
 const bump=async marker=>{const file=join(publicDir,'app.mjs');await writeFile(file,(await readFile(file,'utf8'))+`\nglobalThis.buildMarker='${marker}';\n`);return stamp()};
 const hunt=page=>page.evaluate(()=>navigator.serviceWorker.getRegistration().then(r=>r.update()));
 try{
- browser=await chromium.launch({headless:true});
+ browser=await service.launch(chromium);
  const context=await browser.newContext({viewport:{width:390,height:844},deviceScaleFactor:2,hasTouch:true}),page=await context.newPage(),requests=[];
+
  const pageErrors=[];page.on('pageerror',e=>pageErrors.push(e.message));
  await page.goto(origin);await page.getByRole('tab',{name:'First setup'}).click();await page.locator('[name=setupToken]').fill(token);await page.locator('[name=username]').fill('update-fixture-owner');await page.locator('[name=password]').fill('fixture-password-12345');await page.getByRole('button',{name:'Create owner account'}).click();await page.getByRole('button',{name:'Create household budget',exact:true}).click();await page.getByLabel('Household name').fill('Update fixture');await page.getByLabel('Household passcode').fill('fixture passcode words');await page.getByLabel('Confirm passcode').fill('fixture passcode words');await page.getByRole('button',{name:'Create recovery key'}).click();await page.getByText('I saved the recovery key somewhere safe.').check();await page.getByRole('button',{name:'Create encrypted household'}).click();await page.getByRole('heading',{name:'Today',exact:true}).waitFor();await page.evaluate(()=>navigator.serviceWorker.ready);await page.waitForFunction(()=>navigator.serviceWorker.controller);await page.waitForFunction(()=>document.querySelector('.status strong')?.textContent==='Synced');
  const bar=page.locator('#update-bar');assert.equal(await bar.isVisible(),false,'a first install is not an update');
@@ -46,14 +47,24 @@ try{
  const firstName=await bump('second');await hunt(page);await page.waitForFunction(()=>navigator.serviceWorker.getRegistration().then(r=>Boolean(r.waiting)));await page.waitForTimeout(500);
  assert.equal(await bar.isVisible(),false,'the prompt must not appear over an open form');assert.equal(await page.locator('input[name=description]').inputValue(),'Half typed');
  assert.equal(await page.evaluate(()=>globalThis.buildMarker),undefined);
- await page.locator('.sheet-close').click();await bar.waitFor();assert.match(await bar.innerText(),/Update ready/);
+ await page.locator('.sheet-close').click();
+ await page.getByRole('heading',{name:'Discard unsaved changes?'}).waitFor();
+ assert.equal(await bar.isVisible(),false);
+ await page.getByRole('button',{name:'Keep editing'}).click();
+ assert.equal(await page.locator('input[name=description]').inputValue(),'Half typed');
+ await page.keyboard.press('Escape');
+ await page.getByRole('button',{name:'Discard draft'}).click();
+ await bar.waitFor();assert.match(await bar.innerText(),/Update ready/);
  await page.screenshot({path:join(fixture,'update-ready.png')});
  await page.reload();assert.equal(await page.evaluate(()=>globalThis.buildMarker),undefined,'a plain reload keeps one consistent build');await bar.waitFor();
  // A change waiting to sync holds the prompt back.
  await context.setOffline(true);await page.locator('.status',{hasText:'Offline'}).waitFor();await page.getByRole('button',{name:'Add entry',exact:true}).click();await page.locator('[name=amount]').fill('5');await page.locator('input[name=description]').fill('Queued before update');await page.getByRole('button',{name:'Add entry on this device'}).click();await page.locator('.entry-title',{hasText:'Queued before update'}).waitFor();await page.waitForTimeout(500);assert.equal(await bar.isVisible(),false,'the prompt must wait for a queued change');
  await context.setOffline(false);await page.waitForFunction(()=>document.querySelector('.status strong')?.textContent==='Synced',null,{timeout:15000});await bar.waitFor({timeout:6000});
  await Promise.all([page.waitForEvent('framenavigated',{timeout:10000}),bar.getByRole('button',{name:'Reload',exact:true}).click()]);await page.waitForFunction(()=>globalThis.buildMarker==='second',null,{timeout:10000});
- assert.deepEqual(await page.evaluate(()=>caches.keys()),[firstName]);await page.locator('.entry-title',{hasText:'Queued before update'}).waitFor();assert.equal(await bar.isVisible(),false);
+ const installed=await page.evaluate(()=>caches.keys());
+ assert.deepEqual(installed,[firstName]);
+ assert.ok(await page.evaluate(async name=>(await (await caches.open(name)).match('./budget_engine.wasm'))?.ok,firstName),'the new cache contains the offline engine');
+ await page.locator('.entry-title',{hasText:'Queued before update'}).waitFor();assert.equal(await bar.isVisible(),false);
 
  // The updated build still boots with no network.
  await context.setOffline(true);await page.reload();await page.locator('.entry-title',{hasText:'Queued before update'}).waitFor();assert.equal(await page.evaluate(()=>globalThis.buildMarker),'second');await context.setOffline(false);

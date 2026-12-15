@@ -137,7 +137,7 @@ fn append_resource(output: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
     output.extend_from_slice(&0u32.to_le_bytes()); // Version
     output.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
     output.extend_from_slice(data);
-    while output.len() % 4 != 0 {
+    while !output.len().is_multiple_of(4) {
         output.push(0);
     }
 }

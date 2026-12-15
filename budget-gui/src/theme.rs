@@ -10,6 +10,14 @@
 use budget_core::config::{Colors, Theme};
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, StrokeKind, TextStyle, Vec2};
 use std::cell::RefCell;
+
+/// Keep Tab on the actions inside a menu. A focusable popup background traps
+/// keyboard users on a blank target and swallows Enter before it reaches an item.
+pub fn menu(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>, contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let button = ui.button(label.into());
+    egui::Popup::menu(&button).sense(egui::Sense::hover()).show(contents);
+    button
+}
 use std::collections::HashMap;
 use std::sync::Arc;
 

@@ -164,7 +164,7 @@ impl PaymentList {
             .corner_radius(theme::RADIUS)
             .inner_margin(12.0)
             .show(ui, |ui| {
-                self.search_row(ui, t);
+                self.search_row(ui, t, revision.0);
                 ui.add_space(4.0);
                 self.filter_row(ui, t);
             });
@@ -195,18 +195,23 @@ impl PaymentList {
         self.status = StatusFilter::All;
     }
 
-    fn search_row(&mut self, ui: &mut Ui, t: &Tokens) {
+    fn search_row(&mut self, ui: &mut Ui, t: &Tokens, generation: u64) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(ph::MAGNIFYING_GLASS).color(t.text_muted));
             let search = ui.add_sized(
                 [ui.available_width() - 85.0, 34.0],
                 egui::TextEdit::singleline(&mut self.search)
-                    .id_source("payment_library_search")
+                    .id_source(("payment_library_search", generation))
                     .hint_text("Search description or category")
                     .margin(Vec2::new(10.0, 7.0)),
             );
             crate::accessible_name(ui.ctx(), &search, "Search payments");
             crate::note_text_focus(ui.ctx(), &search);
+            if !self.search.is_empty() && (search.has_focus() || search.lost_focus())
+                && !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.search.clear();
+                self.focus_search = true;
+            }
             if self.focus_search {
                 search.request_focus();
                 self.focus_search = false;
@@ -467,16 +472,15 @@ impl PaymentList {
                 action = Some(Action::EditPayment(payment.id));
             }
         }
-        actions_ui
-            .menu_button(ph::DOTS_THREE, |ui| {
+        let more = crate::theme::menu(&mut actions_ui, ph::DOTS_THREE, |ui| {
                 if ui.button(RichText::new("Delete payment…").color(t.negative)).clicked() {
                     self.selected = Some(payment.id);
                     action = Some(Action::DeletePayment(payment.id));
-                    ui.close_menu();
+                    ui.close();
                 }
-            })
-            .response
-            .on_hover_text("More payment actions");
+            });
+        crate::accessible_name(ui.ctx(), &more, "More payment actions");
+        more.on_hover_text("More payment actions");
         action
     }
 }

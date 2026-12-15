@@ -77,7 +77,10 @@ pub fn validate_payment(p: &Payment) -> Result<(), String> {
     if p.end_mode() == END_MODE_DATE && p.end_date < p.start_date { return Err("Payment ends before it starts.".into()); }
     if !(0..=100000).contains(&p.grace_period_days) { return Err("Grace period is out of range.".into()); }
     for date in p.opt.iter().map(|o| o.date).chain(p.flag.iter().map(|f| f.date)) { valid_date(date)?; }
-    for n in &p.note { if n.date != crate::URL_NOTE_DATE { valid_date(n.date)?; } if n.note.len() > 65536 { return Err("Note is too long.".into()); } }
+    for n in &p.note {
+        if n.date != crate::URL_NOTE_DATE { valid_date(n.date)?; }
+        if n.note.len() > 65536 { return Err("Note is too long.".into()); }
+    }
     for h in &p.hilighting { if h.date != crate::DEFAULT_COLOR_DATE { valid_date(h.date)?; } }
     if p.end_mode() == END_MODE_LOAN_PAID && (p.loan_amount <= 0.0 || p.amount == 0.0) { return Err("Loan needs positive principal and nonzero payment.".into()); }
     validate_schedule_bounds(p)

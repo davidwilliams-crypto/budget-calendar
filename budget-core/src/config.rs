@@ -207,6 +207,7 @@ pub const FONT_KEYS: [(&str, FontDefault); 11] = [
 
 const IGNORED_KEYS: [&str; 5] = ["graphPastBarColor", "graphExtraMonthBarColor", "graphMinBarColor", "graphAvgLineColor", "detailsStatsOnDesc"];
 pub const MAX_RECENT_FILES: usize = 5;
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BudgetConfig {
@@ -448,7 +449,7 @@ impl BudgetConfig {
 
     /// `Config.load`: a missing or unreadable file yields the defaults.
     pub fn load(path: &Path) -> BudgetConfig {
-        match std::fs::read(path) {
+        match crate::bgt::read_limited(path, MAX_CONFIG_BYTES) {
             Ok(b) => {
                 // A hand edit in Notepad may have added a byte-order mark: it is not part of the first key.
                 let text = crate::bgt::latin1_decode(&b);
@@ -466,6 +467,9 @@ impl BudgetConfig {
     /// `.budgetrc.bak`.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let text = format_properties(&self.to_properties());
+        if text.len() > MAX_CONFIG_BYTES || std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_CONFIG_BYTES as u64) {
+            return Err("The settings file exceeds 1 MiB. The previous file was kept.".into());
+        }
         crate::bgt::replace_file(path, &crate::bgt::latin1_encode(&text)).map_err(|e| format!("Exception: {e}"))
     }
 

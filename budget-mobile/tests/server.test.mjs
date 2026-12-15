@@ -5,6 +5,7 @@ import { resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createHook } from 'node:async_hooks';
+import { spawnSync } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
 
 let createBudgetServer;
@@ -92,6 +93,18 @@ async function fixture(t, extra = {}) {
     }, raw: path => fetch(base + path) };
 }
 
+test('service refuses development mode in production or on a public listener before opening storage', () => {
+  for (const [host, mode] of [['0.0.0.0', 'development'], ['::', 'development'], ['127.0.0.1', 'production']]) {
+    const result = spawnSync(process.execPath, [resolve(import.meta.dirname, '../server/start.mjs')], {
+      env: { BUDGET_DEVELOPMENT: '1', BUDGET_HOST: host, NODE_ENV: mode },
+      windowsHide: true, encoding: 'utf8', timeout: 10000
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Development mode requires a local loopback listener outside production/);
+    assert.equal(result.stdout, '');
+  }
+});
+
 test('setup is secret gated, one-time, and credentials remain distinct from bearer sessions', async t => {
   const f = await fixture(t);
   assert.equal((await f.request('POST', '/api/setup', { setupToken: 'wrong', username: ownerName, password })).status, 403);
@@ -120,6 +133,13 @@ test('cookie authentication never returns bearer tokens and browser mutations re
   assert.match(cookie, /HttpOnly/);
   assert.match(cookie, /SameSite=Strict/);
   assert.equal((await f.browser('GET', '/api/me', undefined, cookie)).status, 200);
+  const expected = { 'X-Budget-Account': owner.user.id };
+  assert.equal((await f.browser('GET', '/api/budgets', undefined, cookie, undefined, expected)).status, 200);
+  const wrongAccount = await f.browser('POST', '/api/budgets', { id: randomUUID(), name: 'Wrong session', payload },
+    cookie, undefined, { 'X-Budget-Account': randomUUID() });
+  assert.equal(wrongAccount.status, 401);
+  assert.equal(wrongAccount.data.error.code, 'account_changed');
+  assert.deepEqual((await f.browser('GET', '/api/budgets', undefined, cookie)).data.budgets, []);
   for (const origin of [undefined, 'https://attacker.invalid']) {
     assert.equal((await f.browser('POST', '/api/budgets', { id: randomUUID(), name: 'Fixture', payload }, cookie, origin === undefined ? null : origin)).status, 403);
   }
@@ -546,6 +566,9 @@ test('household passcode records are owner-managed, member-readable, and structu
     { ...slot, memoryKiB: 1024 },
     { ...slot, kdf: 'pbkdf2' },
     { ...slot, salt: 'short' },
+    { ...slot, salt: 'BBBBBBBBBBBBBBBBBBBBBB==' }, // Nonzero padding bits fail native decoding.
+    { ...slot, nonce: [slot.nonce] },
+    { ...slot, wrappedKey: [slot.wrappedKey] },
     { ...slot, nonce: 'A'.repeat(17) },
     { ...slot, wrappedKey: 'A'.repeat(63) },
     { ...slot, extra: true },
@@ -554,7 +577,7 @@ test('household passcode records are owner-managed, member-readable, and structu
     assert.equal(refused.status, 400, JSON.stringify(bad));
   }
   // Replacement and removal stay owner-only and take effect immediately.
-  const next = { ...slot, salt: 'BBBBBBBBBBBBBBBBBBBBBB==' };
+  const next = { ...slot, salt: Buffer.alloc(16, 1).toString('base64') };
   const replaced = await request('PUT', `/api/budgets/${budget.id}/passcode`, { slot: next }, owner.token);
   assert.equal(replaced.status, 200);
   assert.deepEqual((await request('GET', `/api/budgets/${budget.id}/passcode`, undefined, owner.token)).data.slot, next);
@@ -570,4 +593,70 @@ test('household passcode records are owner-managed, member-readable, and structu
   const kick = await request('DELETE', `/api/budgets/${budget.id}/members/${editor.user.id}`, {}, revokedOwner.token);
   assert.equal(kick.status, 200);
   assert.equal((await request('GET', `/api/budgets/${budget.id}/passcode`, undefined, editor.token)).status, 404, 'membership is checked before the slot is served');
+});
+
+test('a new household and its passcode are saved together, and a retry cannot overwrite a newer slot', async t => {
+  const f = await fixture(t);
+  const { token } = await f.setup();
+  const id = randomUUID(), slot = { version: 1, kdf: 'argon2id', kdfVersion: 19, memoryKiB: 65536,
+    iterations: 3, parallelism: 4, salt: 'AAAAAAAAAAAAAAAAAAAAAA==', nonce: 'AAAAAAAAAAAAAAAA', wrappedKey: 'A'.repeat(64) };
+  const create = value => f.request('POST', '/api/budgets', { id, name: 'Fixture', payload, slot: value }, token);
+  assert.equal((await create({ ...slot, salt: [slot.salt] })).status, 400);
+  assert.equal((await f.request('GET', `/api/budgets/${id}`, undefined, token)).status, 404);
+  assert.equal((await create(slot)).data.passcodeSet, true);
+  const path = `/api/budgets/${id}/passcode`;
+  const alternate = { ...slot, nonce: 'B'.repeat(16) };
+  assert.equal((await f.request('PUT', path, { slot: alternate, onlyIfAbsent: true }, token)).status, 409);
+  assert.deepEqual((await f.request('GET', path, undefined, token)).data.slot, slot);
+  assert.equal((await f.request('PUT', path, { slot: alternate, expectedSlot: slot }, token)).status, 200);
+  assert.equal((await f.request('PUT', path, { slot, expectedSlot: slot }, token)).status, 409);
+  assert.equal((await f.request('DELETE', path, { expectedSlot: slot }, token)).status, 409);
+  assert.deepEqual((await f.request('GET', path, undefined, token)).data.slot, alternate);
+  assert.equal((await f.request('DELETE', path, { expectedSlot: alternate }, token)).status, 200);
+});
+
+test('HTTPS sessions rotate on renewed sign-in and stay secure even if development is enabled', async t => {
+  const origin = 'https://fixture.invalid';
+  const f = await fixture(t, { publicOrigin: origin });
+  await f.setup();
+  const login = cookie => f.browser('POST', '/api/login', { username: ownerName, password }, cookie, origin);
+  const first = await login();
+  assert.match(first.headers.get('set-cookie'), /; Secure/);
+  assert.match(first.headers.get('strict-transport-security'), /max-age/);
+  const previous = first.headers.get('set-cookie').split(';')[0];
+  const renewed = await login(previous);
+  assert.equal(renewed.status, 200);
+  assert.equal((await f.browser('GET', '/api/me', undefined, previous, origin)).status, 401);
+  assert.equal((await f.browser('GET', '/api/me', undefined, renewed.headers.get('set-cookie'), origin)).status, 200);
+});
+
+test('a session expiring while a body is in flight cannot finish a write', async t => {
+  const f = await fixture(t, { sessionTtlMs: 10000 });
+  const { token } = await f.setup();
+  const budget = await f.create(token);
+  const input = JSON.stringify({ expectedRevision: 1, operationId: 'late-upload', payload });
+  const status = await new Promise((resolveStatus, reject) => {
+    const req = httpRequest(f.base + '/api/budgets/' + budget.id + '/commits', { method:'POST',
+      headers:{ 'Content-Type':'application/json', 'X-Budget-Client':'native', Authorization:`Bearer ${token}` }
+    }, res => { res.resume(); resolveStatus(res.statusCode); });
+    req.on('error', reject);
+    f.server.once('request', () => { f.advance(11000); req.end(input.slice(1)); });
+    req.write(input.slice(0, 1));
+  });
+  assert.equal(status, 401);
+  const login = await f.request('POST', '/api/login', { username: ownerName, password });
+  assert.equal((await f.request('GET', '/api/budgets/' + budget.id, undefined, login.data.token)).data.revision, 1);
+});
+
+test('overly nested payloads and invalid text are rejected before changing a budget', async t => {
+  const f = await fixture(t);
+  const { token } = await f.setup();
+  const budget = await f.create(token);
+  let deep = {};
+  for (let i=0; i<40; i++) deep={ field:deep };
+  const post = data => f.request('POST', '/api/budgets/' + budget.id + '/commits',
+    { expectedRevision: 1, operationId: 'fixture-limits', payload, ...data }, token);
+  assert.equal((await post({ payload:deep })).status, 413);
+  assert.equal((await post({ summary:'\uD800' })).status, 400);
+  assert.equal((await post({})).data.revision, 2);
 });

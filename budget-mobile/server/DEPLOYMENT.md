@@ -1,6 +1,6 @@
 # Private service deployment
 
-This is a vendor-neutral Node 24.19 service, not a deployed household server. Hosting, service region, spending permission, account recovery and backup ownership remain deployment decisions. The mobile assets and service must share one HTTPS origin. No third-party package install is required.
+This is a vendor-neutral Node 24.24 service, not a deployed household server. Hosting, service region, spending permission, account recovery and backup ownership remain deployment decisions. The mobile assets and service must share one HTTPS origin. No third-party package install is required.
 
 ## Process configuration
 
@@ -15,6 +15,8 @@ Run `node budget-mobile/server/start.mjs` from the unpacked application source. 
 | `BUDGET_HOST` | Internal bind address, default `127.0.0.1`; use a private container interface only when the platform requires it |
 | `BUDGET_MAX_PAYLOAD_BYTES` | Optional lower encrypted snapshot size limit, from 1024 to 8388608 bytes; default 8 MiB |
 | `BUDGET_TRUSTED_PROXY` | Defaults to `none`, ignoring all forwarded client addresses. Set `render` only for a public Render web service behind its managed ingress; also requires Render's platform-provided `RENDER=true` |
+
+The launcher rejects `BUDGET_DEVELOPMENT=1` with `NODE_ENV=production` or a bind address outside `localhost`, `127.0.0.1` and `::1`. On Unix it sets a private file creation mask for new service files. Check the permissions of pre-existing databases, volume mounts, journals and backups separately. On Windows restrict the data directory to the service account.
 
 Do not put real configuration values into source files, screenshots or chat. The service logs only its bind address/port at startup. Configure the reverse proxy and host to avoid request bodies, Authorization/Cookie headers, passwords, invitation codes, setup tokens or encryption keys in logs and traces. Native sessions use Authorization headers; cookie sessions use host-only HttpOnly Secure SameSite=Strict cookies. Refer to [the API contract](../SERVER-CONTRACT.md) for client requirements.
 

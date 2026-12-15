@@ -1,12 +1,8 @@
-//! Load the vendor sample file, rebuild the schedule, save, and compare byte for byte.
+//! Load a generated example, rebuild the schedule, save, and compare byte for byte.
 
 use budget_core::{bgt, BudgetDb, Cal};
-use std::path::Path;
-
-fn sample_text() -> String {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../reference/sample.bgt");
-    bgt::latin1_decode(&std::fs::read(p).expect("reference/sample.bgt"))
-}
+mod common;
+use common::sample_text;
 
 fn load_sample(unlimited: bool) -> BudgetDb {
     let loaded = bgt::load_str(&sample_text(), 20211201, None).unwrap_or_else(|l| panic!("{}", l.log));
@@ -57,10 +53,7 @@ fn sample_december_2021_schedule() {
     println!("Dec 2021: opening {:.2} closing {:.2}", d1.opening_balance, d31.closing_balance);
 }
 
-/// The vendor manual's screenshot (app/doc/image002.jpg) shows sample.bgt in December 2021:
-/// Total Income 3,000.00, Total Expenses -3,030.00. The screenshot's running balances
-/// (opening 2,340.00) do not follow from the file as shipped (the engine gives 24,040.00 from the
-/// 2012-01-16 adjustment of 500.00), so only the month's transaction totals are asserted.
+/// The generated schedule should reproduce the December 2021 totals in the vendor manual.
 #[test]
 fn sample_december_2021_totals_match_manual_screenshot() {
     let mut db = load_sample(false);

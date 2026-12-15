@@ -26,7 +26,7 @@ URL note 99990102 and default highlight 99990101 survive snapshot round trips.
 ## Requests
 
 - `{action:"new",id,name,timeZone,today}` → empty snapshot.
-- `{action:"import",text,id,name,timeZone,today,password?}` → snapshot; text is plain, sealed, or legacy encrypted .bgt content.
+- `{action:"import",text,id,name,timeZone,today,password?}` → snapshot from a complete plain, sealed or legacy encrypted `.bgt` file. A file missing its end marker needs review and a fresh save on Windows before sharing.
 - `{action:"export",snapshot,today,password?}` → `{text}`; without a password the original plain .bgt serialization is retained. With a password, exports use the authenticated standalone format below.
 - `{action:"validate",snapshot}` → `{valid:true}`.
 - `{action:"forecast",snapshot,today,from,to}` → `{days:[{date,openingBalance,closingBalance,adjusted,note,transactions:[{id,internalId,description,category,amount,balance,flag,note,suffix,disabled}]}],lowPoint:{date,balance},totals:{moneyIn,moneyOut}}`. `totals` covers the requested range to the cent; both figures are zero or positive and leave out disabled payments and balance checkpoints.
@@ -46,7 +46,7 @@ Commands use `type` and stable record `id`:
 - `{type:"rename",name}`.
 
 A returned snapshot is a local domain result, never a server acknowledgement.
-Forecast bounds are inclusive; balances preserve real historical checkpoints.
+Forecast bounds are inclusive. Balances preserve real historical checkpoints. A forecast can return up to 50,000 transaction rows with up to 8 MiB of accumulated transaction text. Large or unusually long schedules can reach the calculation limits sooner. When that happens the caller receives an error and can request a shorter range.
 
 ## Raw WebAssembly ABI
 

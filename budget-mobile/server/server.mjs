@@ -28,7 +28,7 @@ function canonical(value) {
   return JSON.stringify(value);
 }
 function text(value, field, min, max) {
-  if (typeof value !== 'string' || value.length < min || value.length > max || /[\u0000-\u001f\u007f]/u.test(value)) {
+  if (typeof value !== 'string' || !value.isWellFormed() || value.length < min || value.length > max || /[\u0000-\u001f\u007f]/u.test(value)) {
     fail(400, 'invalid_request', `Invalid ${field}`);
   }
   return value;
@@ -49,8 +49,9 @@ function passcodeSlot(value) {
     || value.version !== 1 || value.kdf !== 'argon2id' || value.kdfVersion !== 19
     || value.memoryKiB !== 65536 || value.iterations !== 3 || value.parallelism !== 4
     // 16-byte salt -> 22 chars + '=='; 12-byte nonce and 48-byte wrap have no padding.
-    || !/^[A-Za-z0-9+/]{22}==$/.test(value.salt ?? '') || !/^[A-Za-z0-9+/]{16}$/.test(value.nonce ?? '')
-    || !/^[A-Za-z0-9+/]{64}$/.test(value.wrappedKey ?? '')
+    || typeof value.salt !== 'string' || !/^[A-Za-z0-9+/]{21}[AQgw]==$/.test(value.salt)
+    || typeof value.nonce !== 'string' || !/^[A-Za-z0-9+/]{16}$/.test(value.nonce)
+    || typeof value.wrappedKey !== 'string' || !/^[A-Za-z0-9+/]{64}$/.test(value.wrappedKey)
     || Object.keys(value).some(k => !['version', 'kdf', 'kdfVersion', 'memoryKiB', 'iterations', 'parallelism', 'salt', 'nonce', 'wrappedKey'].includes(k))) {
     fail(400, 'invalid_request', 'Invalid household passcode record');
   }
@@ -62,6 +63,16 @@ function revision(value) {
 }
 function payload(value, limit) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail(400, 'invalid_request', 'Payload must be an opaque JSON object');
+  // Bound the work of fingerprinting without interpreting any encrypted contents.
+  let fields = 0;
+  function checkShape(item, depth) {
+    if (depth > 32 || ++fields > 65536) fail(413, 'payload_too_large', 'Payload structure exceeds service limits');
+    if (typeof item === 'number' && !Number.isFinite(item)) fail(400, 'invalid_request', 'Invalid payload number');
+    if (item && typeof item === 'object') {
+      for (const key in item) if (Object.hasOwn(item, key)) checkShape(item[key], depth + 1);
+    }
+  }
+  checkShape(value, 0);
   const encoded = JSON.stringify(value);
   if (Buffer.byteLength(encoded) > limit) fail(413, 'payload_too_large', 'Payload exceeds service limit');
   return encoded;
@@ -95,10 +106,11 @@ export function createBudgetServer(options) {
       (origin.protocol !== 'https:' && !(development && origin.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)))) {
     throw new Error('A public HTTPS origin is required (HTTP localhost is development only)');
   }
-  if (typeof setupToken !== 'string' || setupToken.length < 24) throw new Error('A setup token of at least 24 characters is required');
+  const secure = origin.protocol === 'https:';
+  if (typeof setupToken !== 'string' || setupToken.trim().length < 24) throw new Error('A setup token of at least 24 characters is required');
   if (!Number.isInteger(historyLimit) || historyLimit < 20 || historyLimit > 200) throw new Error('History retention must be 20–200 snapshots');
   if (!Number.isInteger(maxPayloadBytes) || maxPayloadBytes < 1024 || maxPayloadBytes > PAYLOAD_LIMIT) throw new Error('Payload limit must be 1 KiB–8 MiB');
-  if (!(inviteTtlMs > 0) || !(sessionTtlMs > 0)) throw new Error('Session and invitation lifetimes must be positive');
+  if (![inviteTtlMs, sessionTtlMs].every(ms => Number.isSafeInteger(ms) && ms > 0 && now() + ms <= 8640000000000000)) throw new Error('Session and invitation lifetimes must be positive and finite');
   if (!options.dataDir) throw new Error('A private persistent dataDir is required');
   const requestedDataDir = resolve(options.dataDir);
   const publicDir = options.publicDir ? realpathSync(resolve(options.publicDir)) : null;
@@ -210,11 +222,14 @@ export function createBudgetServer(options) {
     const row = sql('SELECT u.*,s.token_hash FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.kind=? AND s.expires_at>?').get(hash(token), native ? 'native' : 'browser', now());
     return row ?? null;
   }
-  function session(user, native, res) {
+  function session(user, native, res, previous) {
     const token = opaqueToken();
-    sql('DELETE FROM sessions WHERE expires_at<=?').run(now());
-    sql('INSERT INTO sessions(token_hash,user_id,kind,expires_at) VALUES(?,?,?,?)').run(hash(token), user.id, native ? 'native' : 'browser', now() + sessionTtlMs);
-    if (!native) res.setHeader('Set-Cookie', `budget_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(sessionTtlMs / 1000)}${development ? '' : '; Secure'}`);
+    transaction(() => {
+      sql('DELETE FROM sessions WHERE expires_at<=?').run(now());
+      if (previous && !native) sql('DELETE FROM sessions WHERE token_hash=?').run(previous.token_hash);
+      sql('INSERT INTO sessions(token_hash,user_id,kind,expires_at) VALUES(?,?,?,?)').run(hash(token), user.id, native ? 'native' : 'browser', now() + sessionTtlMs);
+    });
+    if (!native) res.setHeader('Set-Cookie', `budget_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.ceil(sessionTtlMs / 1000)}${secure ? '; Secure' : ''}`);
     return native ? { user: publicUser(user), token } : { user: publicUser(user) };
   }
   async function body(req, user, identity, limit) {
@@ -229,7 +244,7 @@ export function createBudgetServer(options) {
         chunks.push(chunk);
       }
       let parsed;
-      try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { fail(400, 'invalid_json', 'Invalid JSON body'); }
+      try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); } catch { fail(400, 'invalid_json', 'Invalid JSON body'); }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail(400, 'invalid_request', 'Use a JSON object');
       return parsed;
     } finally { release(); }
@@ -273,7 +288,9 @@ export function createBudgetServer(options) {
     try { actual = await realpath(file); info = await stat(actual); } catch { fail(404, 'not_found', 'Not found'); }
     if (!within(publicDir, actual) || !info.isFile() || info.size > 32 * 1024 * 1024) fail(404, 'not_found', 'Not found');
     const contents = await readFile(actual);
-    res.setHeader('Cache-Control', ['.html', '.webmanifest'].includes(extname(file)) || /(?:service-worker|sw)\.m?js$/.test(file) ? 'no-cache' : 'public, max-age=3600');
+    // The worker and its modules form a single stamped build. Revalidate on a new
+    // installation and ask intermediaries to leave the exact shipped bytes intact.
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.writeHead(200, { 'Content-Type': MIME[extname(file)], 'Content-Length': contents.length });
     res.end(req.method === 'HEAD' ? undefined : contents);
   }
@@ -286,7 +303,7 @@ export function createBudgetServer(options) {
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
-    if (!development) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    if (secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     try {
       const url = new URL(req.url, 'http://internal.invalid');
       const path = url.pathname;
@@ -298,10 +315,20 @@ export function createBudgetServer(options) {
       if (req.headers['sec-fetch-site'] === 'cross-site') fail(403, 'invalid_origin', 'Same-origin request required');
       const identity = clientIdentity(req);
       const user = authenticate(req, native);
+      // The cookie may have changed since this page loaded. Never commit a
+      // queued edit to a shared household under another member's identity.
+      if (req.headers['x-budget-account'] !== undefined && req.headers['x-budget-account'] !== user?.id) {
+        fail(401, 'account_changed', 'The signed-in account has changed. Sign in again.');
+      }
       const authRoute = ['/api/setup', '/api/login', '/api/invites/accept'].includes(path) && req.method === 'POST';
       if (user) throttle(authenticatedRate, user.id, 1200, 60000);
       else if (!authRoute) throttle(anonymousRate, identity, 1200, 60000);
-      const readBody = () => body(req, user, identity, authRoute ? AUTH_BODY_LIMIT : maxPayloadBytes + 64 * 1024);
+      const readBody = async (limit = AUTH_BODY_LIMIT) => {
+        const input = await body(req, user, identity, limit);
+        // The session can expire or be signed out while the client uploads the body.
+        if (user && !authenticate(req, native)) fail(401, 'authentication_required', 'Sign in required');
+        return input;
+      };
       if (authRoute) {
         throttle(authenticationRate, `${path}:${identity}`, 10);
         releaseAuthentication = admitAuthentication(identity);
@@ -323,7 +350,7 @@ export function createBudgetServer(options) {
           const calculated = await kdf(secret, found?.salt ?? 'a37e3bc6cc89ad7394322d60317fe155');
           const expected = found ? Buffer.from(found.password_hash, 'hex') : Buffer.alloc(64);
           if (!timingSafeEqual(calculated, expected) || !found) fail(401, 'invalid_credentials', 'Invalid username or password');
-          return send(res, 200, session(found, native, res));
+          return send(res, 200, session(found, native, res, user));
         }
         text(input.code, 'invitation code', 32, 128);
         const invite = sql('SELECT * FROM invites WHERE code_hash=?').get(hash(input.code));
@@ -355,7 +382,7 @@ export function createBudgetServer(options) {
       if (path === '/api/logout' && req.method === 'POST') {
         await readBody();
         sql('DELETE FROM sessions WHERE token_hash=?').run(user.token_hash);
-        if (!native) res.setHeader('Set-Cookie', `budget_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${development ? '' : '; Secure'}`);
+        if (!native) res.setHeader('Set-Cookie', `budget_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure ? '; Secure' : ''}`);
         return send(res, 200, { ok: true });
       }
       if (path === '/api/budgets') {
@@ -364,18 +391,21 @@ export function createBudgetServer(options) {
           return send(res, 200, { budgets });
         }
         if (req.method === 'POST') {
-          const input = await readBody();
+          const input = await readBody(maxPayloadBytes + 64 * 1024);
           if (typeof input.id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(input.id)) fail(400, 'invalid_request', 'A UUID budget id is required');
-          const name = text(input.name, 'name', 1, 100); const encoded = payload(input.payload, maxPayloadBytes);
+          const name = text(input.name, 'name', 1, 100).trim(); const encoded = payload(input.payload, maxPayloadBytes);
+          if (!name) fail(400, 'invalid_request', 'Enter a household name');
+          const slot = input.slot === undefined ? null : passcodeSlot(input.slot);
           const result = transaction(() => {
             if (sql('SELECT 1 FROM budgets WHERE id=?').get(input.id)) fail(409, 'budget_exists', 'Budget ID is already in use');
             if (sql('SELECT count(*) AS n FROM budgets').get().n >= 16) fail(507, 'storage_limit', 'Household budget limit reached');
             sql('INSERT INTO budgets(id,name,revision) VALUES(?,?,1)').run(input.id, name);
             sql("INSERT INTO members(budget_id,user_id,role) VALUES(?,?,'owner')").run(input.id, user.id);
             sql("INSERT INTO snapshots(budget_id,revision,payload,author_id,summary,created_at) VALUES(?,1,?,?,'Created budget',?)").run(input.id, encoded, user.id, iso());
+            if (slot) sql('INSERT INTO passcodes(budget_id,slot,updated_at,updated_by) VALUES(?,?,?,?)').run(input.id, JSON.stringify(slot), iso(), user.id);
             return snapshot(membership(input.id, user.id));
           });
-          return send(res, 201, result);
+          return send(res, 201, slot ? { ...result, passcodeSet: true } : result);
         }
       }
       const match = /^\/api\/budgets\/([A-Za-z0-9-]{1,128})(?:\/(commits|history|invites|members|passcode)(?:\/([A-Za-z0-9-]{1,128}))?)?$/.exec(path);
@@ -383,6 +413,19 @@ export function createBudgetServer(options) {
       const [, budgetId, route, item] = match;
       const budget = membership(budgetId, user.id);
       if (route === 'passcode' && !item) {
+        // Optional compare-and-set for owners editing the slot from several devices.
+        const checkSlot = input => {
+          if (input.onlyIfAbsent !== undefined && typeof input.onlyIfAbsent !== 'boolean') fail(400, 'invalid_request', 'Invalid passcode condition');
+          if (!input.onlyIfAbsent && input.expectedSlot === undefined) return;
+          const row = sql('SELECT slot FROM passcodes WHERE budget_id=?').get(budgetId);
+          if (input.onlyIfAbsent && row) fail(409, 'passcode_exists', 'This household already has a passcode');
+          if (input.expectedSlot !== undefined) {
+            const expected = passcodeSlot(input.expectedSlot), actual = row && JSON.parse(row.slot);
+            if (!actual || Object.keys(expected).some(field => expected[field] !== actual[field])) {
+              fail(409, 'passcode_changed', 'The household passcode changed on another device. Refresh and try again.');
+            }
+          }
+        };
         // A member device unlocks with the passcode; only the owner chooses it.
         if (req.method === 'GET') {
           const row = sql('SELECT slot,updated_at AS updatedAt FROM passcodes WHERE budget_id=?').get(budgetId);
@@ -395,19 +438,29 @@ export function createBudgetServer(options) {
           const slot = passcodeSlot(input.slot);
           const encoded = JSON.stringify(slot);
           if (Buffer.byteLength(encoded) > 4096) fail(413, 'payload_too_large', 'Passcode record exceeds service limit');
-          transaction(() => { membership(budgetId, user.id, true); sql('INSERT INTO passcodes(budget_id,slot,updated_at,updated_by) VALUES(?,?,?,?) ON CONFLICT(budget_id) DO UPDATE SET slot=excluded.slot,updated_at=excluded.updated_at,updated_by=excluded.updated_by').run(budgetId, encoded, iso(), user.id); });
-          return send(res, 200, { ok: true, updatedAt: iso() });
+          const updatedAt = iso();
+          transaction(() => {
+            membership(budgetId, user.id, true);
+            checkSlot(input);
+            sql('INSERT INTO passcodes(budget_id,slot,updated_at,updated_by) VALUES(?,?,?,?) ON CONFLICT(budget_id) DO UPDATE SET slot=excluded.slot,updated_at=excluded.updated_at,updated_by=excluded.updated_by').run(budgetId, encoded, updatedAt, user.id);
+          });
+          return send(res, 200, { ok: true, updatedAt });
         }
         if (req.method === 'DELETE') {
           membership(budgetId, user.id, true);
-          await readBody();
-          transaction(() => { membership(budgetId, user.id, true); sql('DELETE FROM passcodes WHERE budget_id=?').run(budgetId); });
+          const input = await readBody();
+          transaction(() => {
+            membership(budgetId, user.id, true);
+            checkSlot(input);
+            sql('DELETE FROM passcodes WHERE budget_id=?').run(budgetId);
+          });
           return send(res, 200, { ok: true });
         }
       }
       if (!route && req.method === 'GET') return send(res, 200, snapshot(budget));
-      if (route === 'commits' && !item && req.method === 'POST') return send(res, 200, commit(user, budgetId, await readBody()));
+      if (route === 'commits' && !item && req.method === 'POST') return send(res, 200, commit(user, budgetId, await readBody(maxPayloadBytes + 64 * 1024)));
       if (route === 'history' && req.method === 'GET') {
+        if (item && !/^[1-9][0-9]*$/.test(item)) fail(400, 'invalid_request', 'Invalid revision');
         if (item) return send(res, 200, snapshot(budget, revision(Number(item))));
         const history = sql('SELECT s.revision,s.author_id,u.username,s.summary,s.created_at,s.operation_id FROM snapshots s JOIN users u ON u.id=s.author_id WHERE budget_id=? ORDER BY revision DESC LIMIT ?').all(budgetId, historyLimit).map(row => ({ revision: row.revision, author: { id: row.author_id, username: row.username }, summary: row.summary, createdAt: row.created_at, operationId: row.operation_id }));
         return send(res, 200, { history });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {api,ApiError,OfflineError,connection,isOffline} from '../public/api.mjs';
+import {api,ApiError,OfflineError,connection,isOffline,checkedAccount,checkedBudgets} from '../public/api.mjs';
 import {syncStatus,syncAge,updateAllowed} from '../public/status.mjs';
 
 const now=Date.UTC(2026,9,30,12);
@@ -38,6 +38,20 @@ test('the update prompt waits for forms, queued saves and conflicts',()=>{
  const clear={sheetOpen:false,signInForm:false,pending:0,conflict:false,busy:false};
  assert.equal(updateAllowed(clear),true);
  for(const blocked of [{sheetOpen:true},{signInForm:true},{pending:1},{conflict:true},{busy:true}])assert.equal(updateAllowed({...clear,...blocked}),false,JSON.stringify(blocked));
+});
+test('only a confirmed account and a unique household list can be opened',async()=>{
+ const member={id:'member-id',username:'owner'};
+ assert.deepEqual(checkedAccount(member,' Owner ','member-id'),member);
+ assert.throws(()=>checkedAccount(member,'owner','other-id'));
+ assert.throws(()=>checkedAccount(member,'different'));
+ assert.throws(()=>checkedAccount({...member,id:'other:account'}));
+ const home={id:'home-id',name:'Fixture',revision:1,role:'owner'};
+ assert.deepEqual(checkedBudgets([home]),[home]);
+ for(const invalid of [null,[home,home],[{...home,id:'../me'}],[{...home,revision:0}],[{...home,role:'unexpected'}]])assert.throws(()=>checkedBudgets(invalid));
+ reset();
+ const calls=respond(new Response('{}'));
+ await api('/budgets/home-id/commits',{},'POST',member.id);
+ assert.equal(calls[0][1].headers['X-Budget-Account'],member.id);
 });
 test('a browser network failure becomes a typed offline error with plain words',async()=>{
  reset();respond(new TypeError('Failed to fetch'));

@@ -290,12 +290,12 @@ pub fn snapshot_to_db(
     db.notes = snapshot.notes.clone();
     db.version = snapshot.format_version.clone();
     db.next_payment_id = snapshot.next_id;
-    let (start, end) = db.window(&Cal::from_int(view_date), months, false);
+    let (start, end) = db.checked_window(&Cal::from_int(view_date), months, false)?;
     let days = Cal::diff(&start, &end).max(0) as usize + 1;
     if days > 366000 || days.saturating_mul(db.payments.len().max(1)) > 8000000 {
         return Err("Budget history exceeds the shared engine calculation bound.".into());
     }
-    db.rebuild_db(&Cal::from_int(view_date), months, false);
+    db.place_window(start, end);
     Ok(db)
 }
 
@@ -380,6 +380,8 @@ fn forecast(s: &Snapshot, today: i32, from: i32, to: i32) -> Result<Value, Strin
     let mut date = a;
     let mut days = Vec::new();
     let mut low = (from, f64::INFINITY);
+    let mut rows = 0usize;
+    let mut text_bytes = 0usize;
     let (mut money_in, mut money_out) = (0.0, 0.0);
     loop {
         let d = db
@@ -397,11 +399,27 @@ fn forecast(s: &Snapshot, today: i32, from: i32, to: i32) -> Result<Value, Strin
                 money_in = snap_to_cent(money_in + t.amount)
             }
         }
-        let transactions:Vec<Value>=d.transactions.iter().map(|t|{
-            let p=&db.payments[t.pmt];let id=stable_ids.get(&p.id).copied().unwrap();
-            json!({"id":id,"internalId":p.id,"description":p.description,"category":p.category,"amount":t.amount,"balance":t.balance,"flag":p.get_flag(date.get()).to_string(),"note":p.get_note(date.get()).unwrap_or_default(),"suffix":t.suffix.to_string(),"disabled":p.disabled})
-        }).collect();
-        days.push(json!({"date":date.get(),"openingBalance":d.opening_balance,"closingBalance":d.closing_balance,"adjusted":d.closing_balance_adjusted,"note":db.day_note(&date),"transactions":transactions}));
+        // The same description can appear on thousands of days. Bound the
+        // expanded result before repeating strings into the JSON tree in WASM.
+        let note = db.day_note(&date);
+        text_bytes += note.as_ref().map_or(0, String::len);
+        rows += d.transactions.len();
+        let mut transactions = Vec::new();
+        for t in &d.transactions {
+            let p = &db.payments[t.pmt];
+            let id = stable_ids[&p.id];
+            let line_note = p.get_note(date.get()).unwrap_or_default();
+            text_bytes = text_bytes.saturating_add(id.len() + p.description.len()
+                + p.category.as_ref().map_or(0, String::len) + line_note.len());
+            if rows > 50_000 || text_bytes > MAX_REQUEST_BYTES {
+                return Err("This forecast is too large to display. Choose a shorter date range.".into());
+            }
+            transactions.push(json!({"id":id,"internalId":p.id,"description":p.description,"category":p.category,
+                "amount":t.amount,"balance":t.balance,"flag":p.get_flag(date.get()).to_string(),
+                "note":line_note,"suffix":t.suffix.to_string(),"disabled":p.disabled}));
+        }
+        days.push(json!({"date":date.get(),"openingBalance":d.opening_balance,"closingBalance":d.closing_balance,
+            "adjusted":d.closing_balance_adjusted,"note":note,"transactions":transactions}));
         if date.get() == to {
             break;
         }
@@ -534,6 +552,9 @@ fn dispatch(v: Value) -> Result<Value, String> {
             let text = string(&v, "text")?;
             let password = v.get("password").and_then(Value::as_str);
             let loaded = bgt::load_str(text, today, password).map_err(|e| e.log)?;
+            if loaded.missing_end_marker {
+                return Err("This file has no end marker and may be incomplete. Review it in the desktop app and save a complete copy before sharing.".into());
+            }
             if loaded.log != format!("done.\n{} entries loaded.\n", loaded.payments.len()) {
                 return Err(format!(
                     "Import needs repair before sharing: {}",

@@ -56,6 +56,13 @@ pub struct Job {
     edits: u64,
 }
 
+impl Drop for Job {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
+}
+
 impl Job {
     /// `None` for a file that is sealed while the draft has no password (an unsealed backup being
     /// restored): a copy would be less protected than the budget, so none is written.
@@ -140,9 +147,12 @@ pub fn find(dir: &Path, budget: &Path, current: Option<u64>) -> Found {
     match decide(&copy, &crate::recent_key(budget), current) {
         Decision::Ignore => Found::Nothing,
         Decision::Offer { file_changed } => {
-            let written = chrono::DateTime::<chrono::Local>::from(UNIX_EPOCH + Duration::from_millis(copy.written_ms));
+            let written = i64::try_from(copy.written_ms).ok()
+                .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+                .map(|time| time.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_else(|| "Unknown date".to_string());
             Found::Offer(Offer { budget: budget.to_path_buf(), bytes: bgt::latin1_encode(&copy.text), file,
-                written: written.format("%Y-%m-%d %H:%M:%S").to_string(), file_changed })
+                written, file_changed })
         }
     }
 }
@@ -300,9 +310,9 @@ static PANIC_TARGET: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 static IN_PANIC_HOOK: AtomicBool = AtomicBool::new(false);
 
 /// One line for the log. It takes no panic message: those can quote values from the budget.
-fn crash_line(now: chrono::DateTime<chrono::Local>, thread: Option<&str>, location: Option<&std::panic::Location>) -> String {
+fn crash_line(now: jiff::ZonedDateTime, thread: Option<&str>, location: Option<&std::panic::Location>) -> String {
     let place = location.map_or_else(|| "an unknown place".to_string(), |at| format!("{}:{}", at.file(), at.line()));
-    format!("{} Budget Calendar {} ({}) stopped at {place} on thread {}\n", now.format("%Y-%m-%d %H:%M:%S"), crate::version::VERSION, crate::version::BUILD_ID, thread.unwrap_or("unnamed"))
+    format!("{} Budget Calendar {} ({}) stopped at {place} on thread {}\n", now.strftime("%Y-%m-%d %H:%M:%S"), crate::version::VERSION, crate::version::BUILD_ID, thread.unwrap_or("unnamed"))
 }
 
 fn append_log(dir: &Path, line: &str) {
@@ -320,7 +330,7 @@ pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if !IN_PANIC_HOOK.swap(true, Ordering::SeqCst) {
-            append_log(&app_dir(), &crash_line(chrono::Local::now(), std::thread::current().name(), info.location()));
+            append_log(&app_dir(), &crash_line(jiff::ZonedDateTime::now(), std::thread::current().name(), info.location()));
             let target = PANIC_TARGET.try_lock().ok().and_then(|target| target.clone());
             if let Some(shared) = target {
                 let latest = shared.latest.try_lock().ok().and_then(|job| job.clone());
@@ -552,7 +562,7 @@ mod tests {
         let (other, _other_dir) = fixture();
         let mut newer = other.db.clone().unwrap();
         newer.notes = "Saved on another computer".into();
-        document::save_checked(&newer, &path, None, None).unwrap();
+        bgt::save_file(&path, &newer.to_text(None).unwrap()).unwrap();
         let (app, _scratch) = reopen(&dir, &path, None);
         assert!(app.dialogs.recovery.as_ref().expect("the unsaved work is still offered").file_changed);
 
@@ -571,7 +581,7 @@ mod tests {
         edit(&mut app);
         frame(&mut app, &ctx, false);
         wait(&mut app, &ctx, |app| copy_of(app, &path).exists());
-        document::save_checked(app.db.as_ref().unwrap(), &path, None, None).unwrap();
+        document::save_checked(app.db.as_ref().unwrap(), &path, None, app.saved_bytes.as_deref()).unwrap();
         app.journal.clear();
         drop(app);
         let (app, _scratch) = reopen(&dir, &path, None);
@@ -801,7 +811,7 @@ mod tests {
         assert!(!app.journal.shared.write_latest(latest));
         assert_eq!(std::fs::read(copy_of(&app, &path)).unwrap(), before);
 
-        let line = crash_line(chrono::Local::now(), Some("main"), Some(std::panic::Location::caller()));
+        let line = crash_line(jiff::ZonedDateTime::now(), Some("main"), Some(std::panic::Location::caller()));
         assert!(line.contains("recovery.rs:") && line.contains(crate::version::VERSION) && line.ends_with("on thread main\n"), "{line}");
         let dir = app.journal.dir().with_file_name("log-test");
         append_log(&dir, &line);

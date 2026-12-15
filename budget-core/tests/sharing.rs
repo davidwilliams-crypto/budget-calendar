@@ -21,6 +21,28 @@ fn ask(v: Value) -> Value {
     serde_json::from_str(&request_json(&v.to_string())).unwrap()
 }
 #[test]
+fn sharing_requires_a_complete_file_and_bounded_forecast_output() {
+    let file = "v,2\n:\n=,\n-10.0, A, 20260101, 1m, 5, 20261201, 48,  \n";
+    let import = |text: &str| ask(json!({"action":"import","text":text,"today":20261029,
+        "id":"fixture","name":"Fixture","timeZone":"America/Halifax"}));
+    let incomplete = import(file);
+    assert_eq!(incomplete["ok"], false);
+    assert!(incomplete["error"].as_str().unwrap().contains("end marker"));
+    let complete = import(&format!("{file}## END-OF-DATA; line_no=5 ##"));
+    assert_eq!(complete["ok"], true, "{complete}");
+
+    let mut snapshot = fixture();
+    let p = &mut snapshot.payments[0].payment;
+    p.freq_type = 'd';
+    p.description = "a".repeat(4096);
+    let result = ask(json!({"action":"forecast","snapshot":snapshot,"today":20261029,"from":20261001,"to":20331001}));
+    assert_eq!(result["ok"], false);
+    assert!(result["error"].as_str().unwrap().contains("shorter date range"));
+    let short = ask(json!({"action":"forecast","snapshot":snapshot,"today":20261029,"from":20261001,"to":20261031}));
+    assert_eq!(short["ok"], true);
+}
+
+#[test]
 fn snapshot_roundtrip_retains_all_persisted_fields_and_stable_ids() {
     let snap = fixture();
     let db = snapshot_to_db(&snap, 20261029, 20261001, 12).unwrap();

@@ -30,6 +30,7 @@ Press **Ctrl+S** to save. If you forget, Budget Calendar asks before closing, an
 ## Keeping your budget safe
 
 - Your budget is a single `.bgt` file on your PC. Nothing is sent anywhere unless you choose **File → Shared budget…**.
+- To protect the budget with a password, choose **File → Save encrypted as…** and pick a new filename. The app switches to the encrypted file. There is no password reset. The original and its older backups keep their previous protection.
 - Back up that file the way you back up your photos and documents, for example in OneDrive or on a USB stick.
 - **File → Restore previous version…** brings back an earlier save if you make a mistake.
 

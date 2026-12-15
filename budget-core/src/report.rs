@@ -112,10 +112,11 @@ fn whole(v: f64) -> String {
 /// `f2html(v)`: black/red, always two decimals.
 pub fn f2html(v: f64) -> String { amount2html(v, None, NORMAL_COLORS, true) }
 
-/// `f2html_no_zero(v)`: `""` when `|v| < 1.0` (integer division of cents), else `amount2html`.
+/// Hide only values that round to zero at the selected display precision.
 pub fn f2html_no_zero(v: f64, show_decimals: bool) -> String {
     let v = snap_to_cent(v); // -0.9999999999999999 is -1.00, not "less than a dollar"
-    if ((v * 100.0) as i32) / 100 == 0 { String::new() } else { amount2html(v, None, NORMAL_COLORS, show_decimals) }
+    let threshold = if show_decimals { 0.005 } else { 0.5 };
+    if v.abs() < threshold { String::new() } else { amount2html(v, None, NORMAL_COLORS, show_decimals) }
 }
 
 /// `escape_html_text`: `& < > " '` escaped, code points > 255 as `&#x{hex};`.
@@ -305,20 +306,39 @@ fn stat_formula(col: char, first_row: usize, rows: &[Row]) -> String {
     let mut s = String::from(" FORMULA=\"=");
     let mut found = false;
     for (i, r) in rows.iter().enumerate() {
-        if !r.key.starts_with(INDENT) { s.push_str(&format!("+{col}{}", first_row + i)); found = true; }
+        if !r.is_sub {
+            s.push_str(&format!("+{col}{}", first_row + i));
+            if s.len() > 8000 { return String::new(); }
+            found = true;
+        }
     }
     if !found { s.push_str("0.0"); }
     s + "\" "
 }
 
-fn excel_entries(w: &mut UnicodishWriter, rows: &[Row], r: &mut usize, den: &str) {
+/// Some spreadsheet viewers read only the HTML cell contents. Keep those in
+/// agreement with the formulas, including a month with no income or expenses.
+fn excel_percent(row: usize, value: f64, st: &Stats) -> String {
+    let (cell, denominator) = if st.total_income != 0.0 {
+        ("B3", st.total_income)
+    } else if st.total_expense != 0.0 {
+        ("B2", st.total_expense)
+    } else {
+        return ">—".into();
+    };
+    format!("FORMULA='=B{row}/{cell}*100.0'>{}", format_frac2(value / denominator * 100.0))
+}
+
+fn excel_entries(w: &mut UnicodishWriter, rows: &[Row], r: &mut usize, st: &Stats) {
     let s = excel_number_style();
     for (i, row) in rows.iter().enumerate() {
         let mut desc = escape_html_text(get_desc(&row.key));
         let mut sum = String::new();
-        if desc.starts_with(INDENT) { desc = format!("{NBSP4}{desc}"); }
-        else { sum = format!(" FORMULA='=SUM(B{}..B{})'", *r + 1, *r + sub_count(rows, i)); }
-        w.write(&format!("<TR><TD>{NBSP3}{desc}<TD ALIGN=RIGHT {s}{sum}>{}<TD ALIGN=RIGHT {s}FORMULA='=B{r}/{den}*100.0'>?\n", format_frac2(row.amount)));
+        let children = if row.is_sub { 0 } else { sub_count(rows, i) };
+        if row.is_sub { desc = format!("{NBSP4}{desc}"); }
+        else if children > 0 { sum = format!(" FORMULA='=SUM(B{}:B{})'", *r + 1, *r + children); }
+        w.write(&format!("<TR><TD>{NBSP3}{desc}<TD ALIGN=RIGHT {s}{sum}>{}<TD ALIGN=RIGHT {s}{}\n",
+            format_frac2(row.amount), excel_percent(*r, row.amount, st)));
         if (row.amount - row.planned_amount).abs() >= 0.005 {
             w.write(&format!("<TD ALIGN=RIGHT><FONT COLOR=aaAAaa>{}</FONT>\n", format_frac2(row.amount - row.planned_amount)));
         }
@@ -326,7 +346,7 @@ fn excel_entries(w: &mut UnicodishWriter, rows: &[Row], r: &mut usize, den: &str
     }
 }
 
-/// "Excel Report" in the Stats window (§5). Amount cells hold `0.001` / `?` placeholders for Excel formulas.
+/// Statistics with both spreadsheet formulas and readable precomputed totals.
 pub fn generate_excel_stats_report(st: &Stats) -> String {
     let s = excel_number_style();
     let mut w = UnicodishWriter::default();
@@ -334,16 +354,17 @@ pub fn generate_excel_stats_report(st: &Stats) -> String {
     w.write("<TABLE BORDER=0 CELLSPACING=2>\n");
     w.write(&format!("<CAPTION>Budget from <B>{}</B> to <B>{}</B></CAPTION>\n", sdate(&st.start), sdate(&st.end)));
     w.write("<TR bgcolor=eeEEee><TD><B>Description</B><TD ALIGN=RIGHT><B>Amount</B><TD ALIGN=RIGHT><B>%</B><TD ALIGN=RIGHT><B>&#43;&#47;&#45;</B>");
-    let den = if st.total_income != 0.0 { "B3" } else { "B2" };
-    w.write(&format!("<TR><TD><B>Disposable Income:</B><TD ALIGN=RIGHT {s} FORMULA='=B3+B{}'>0.001<TD ALIGN=RIGHT {s} FORMULA='=B2/{den}*100'>?\n<TD ALIGN=RIGHT>\n", st.income.len() + 4));
-    w.write(&format!("<TR><TD><B>Total Income:</B><TD ALIGN=RIGHT {s}{}>0.001<TD ALIGN=RIGHT {s}>100.00\n<TD ALIGN=RIGHT><FONT COLOR=aaAAaa>{}</FONT>\n",
-        stat_formula('B', 4, &st.income), format_frac2(st.total_income - st.total_planned_income)));
+    w.write(&format!("<TR><TD><B>Disposable Income:</B><TD ALIGN=RIGHT {s} FORMULA='=B3+B{}'>{}<TD ALIGN=RIGHT {s}{}\n<TD ALIGN=RIGHT>\n",
+        st.income.len() + 4, format_frac2(st.net()), excel_percent(2, st.net(), st)));
+    let income_percent = if st.total_income != 0.0 { "100.00" } else if st.total_expense != 0.0 { "0.00" } else { "—" };
+    w.write(&format!("<TR><TD><B>Total Income:</B><TD ALIGN=RIGHT {s}{}>{}<TD ALIGN=RIGHT {s}>{income_percent}\n<TD ALIGN=RIGHT><FONT COLOR=aaAAaa>{}</FONT>\n",
+        stat_formula('B', 4, &st.income), format_frac2(st.total_income), format_frac2(st.total_income - st.total_planned_income)));
     let mut r = 4;
-    excel_entries(&mut w, &st.income, &mut r, den);
-    w.write(&format!("<TR><TD><B>Total Expenses:</B><TD ALIGN=RIGHT {s}{}>0.001<TD ALIGN=RIGHT {s}FORMULA='=B{r}/{den}*100.0'>?\n<TD ALIGN=RIGHT><FONT COLOR=aaAAaa>{}</FONT>\n",
-        stat_formula('B', r + 1, &st.expense), format_frac2(st.total_expense - st.total_planned_expense)));
+    excel_entries(&mut w, &st.income, &mut r, st);
+    w.write(&format!("<TR><TD><B>Total Expenses:</B><TD ALIGN=RIGHT {s}{}>{}<TD ALIGN=RIGHT {s}{}\n<TD ALIGN=RIGHT><FONT COLOR=aaAAaa>{}</FONT>\n",
+        stat_formula('B', r + 1, &st.expense), format_frac2(st.total_expense), excel_percent(r, st.total_expense, st), format_frac2(st.total_expense - st.total_planned_expense)));
     r += 1;
-    excel_entries(&mut w, &st.expense, &mut r, den);
+    excel_entries(&mut w, &st.expense, &mut r, st);
     for (desc, amount) in balance_lines(st) { w.write(&format!("<TR><TD><B>{desc}:</B><TD ALIGN=RIGHT {s}>{}<TD><TD>\n", format_frac2(amount))); }
     w.write("</TABLE></HTML>"); // quirk: no </BODY>
     w.out
@@ -631,6 +652,21 @@ pub fn generate_month_by_month_report(db: &mut BudgetDb, st: &Stats, show_decima
 // §8 Monthly Detailed / Monthly Excel report -> generateReport
 // ---------------------------------------------------------------------------------------------
 
+/// Sum only transaction rows that actually moved the balance. In particular,
+/// notes, disabled transactions and balance corrections are not cash flow.
+/// Collapse contiguous runs into ranges. Very fragmented months retain their
+/// computed values when a formula would be too long to import reliably.
+fn transaction_sum(column: char, ranges: &[(usize, usize)]) -> String {
+    if ranges.is_empty() { return " FORMULA=\"=0\"".into(); }
+    if ranges.len() > 255 { return String::new(); }
+    let mut terms = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        terms.push(format!("{column}{start}:{column}{end}"));
+    }
+    let formula = format!(" FORMULA=\"=SUM({})\"", terms.join(","));
+    if formula.len() <= 8000 { formula } else { String::new() }
+}
+
 /// `generateReport(start, end, path, mode)`. Columns: A Date, B image, C Category, D Payee,
 /// E positive amount, F negative amount, G balance (Excel `FORMULA=` attributes refer to them).
 pub fn generate_report(db: &mut BudgetDb, start: &Cal, end: &Cal, mode: ReportMode, images: ImageResolver) -> String {
@@ -641,9 +677,10 @@ pub fn generate_report(db: &mut BudgetDb, start: &Cal, end: &Cal, mode: ReportMo
     let num = |x: f64| if is_excel { fmt(x) } else { f2html(x) };
     // A spreadsheet evaluates an imported cell that starts with `=`, `+`, `-` or `@`: indent such text.
     let cell_text = |t: &str| { let t = escape_html_text(t); if is_excel && t.trim_start().starts_with(['=', '+', '-', '@']) { format!("{NBSP3}{t}") } else { t } };
-    // quirk: the Excel red font is never closed
-    let bal = |x: f64| if is_excel { format!("{}{}", if x <= -0.005 { "<FONT COLOR=ff0000>" } else { "" }, fmt(x)) } else { f2html(x) };
-    let mut first_data_row = 3usize;
+    let bal = |x: f64| if !is_excel { f2html(x) } else if x <= -0.005 {
+        format!("<FONT COLOR=ff0000>{}</FONT>", fmt(x))
+    } else { fmt(x) };
+    let text_style = if is_excel { r#" STYLE="mso-number-format:'\@'""# } else { "" };
     let mut row = 0usize;
     let starting_date = db.starting_balance_date();
     let mut m = *start;
@@ -669,6 +706,7 @@ pub fn generate_report(db: &mut BudgetDb, start: &Cal, end: &Cal, mode: ReportMo
             repeat("&nbsp;", 30), if is_excel { fmt(balance) } else { f2html(balance) }));
         row += if is_excel { 3 } else { 4 };
         let mut shade = true;
+        let mut active_rows: Vec<(usize, usize)> = Vec::new();
         while d.le(&last) {
             let mut show_date = true;
             let day = db.get_day(&d).cloned().unwrap_or_default();
@@ -687,7 +725,14 @@ pub fn generate_report(db: &mut BudgetDb, start: &Cal, end: &Cal, mode: ReportMo
             }
             for t in &day.transactions {
                 let pmt = &db.payments[t.pmt];
-                if !pmt.disabled { balance += t.amount; }
+                if !pmt.disabled {
+                    balance += t.amount;
+                    if let Some((_, end)) = active_rows.last_mut().filter(|(_, end)| *end + 1 == row) {
+                        *end = row;
+                    } else {
+                        active_rows.push((row, row));
+                    }
+                }
                 let img = match &pmt.image_path {
                     Some(p) if !p.is_empty() && !is_excel => format!("<IMG SRC=\"{}\">", embedded_src(&format!("file://images/{p}"), false, images)),
                     _ => String::new(),
@@ -699,7 +744,7 @@ pub fn generate_report(db: &mut BudgetDb, start: &Cal, end: &Cal, mode: ReportMo
                 let pos = if t.amount >= 0.0 { amt(t.amount) } else { String::new() };
                 let neg = if t.amount < 0.0 { amt(t.amount) } else { String::new() };
                 let bal_cell = if !is_excel && pmt.disabled { "<TD>".to_string() } else { format!("<TD ALIGN=RIGHT {c}{num_attr} {formula}>{}", bal(balance)) };
-                w.write(&format!("<TR {c}><TD ALIGN=CENTER {c}>{}<TD WIDTH=18>{img}<TD ALIGN=LEFT {c}>{}<TD ALIGN=LEFT {c}>{}{}{note}<TD ALIGN=RIGHT {c}{num_attr}>{pos}<TD ALIGN=RIGHT {c}{num_attr}>{neg}{bal_cell}</TR>\n",
+                w.write(&format!("<TR {c}><TD ALIGN=CENTER {c}>{}<TD WIDTH=18>{img}<TD ALIGN=LEFT {c}{text_style}>{}<TD ALIGN=LEFT {c}{text_style}>{}{}{note}<TD ALIGN=RIGHT {c}{num_attr}>{pos}<TD ALIGN=RIGHT {c}{num_attr}>{neg}{bal_cell}</TR>\n",
                     date_cell(show_date), html_string(pmt, &cell_text(pmt.category.as_deref().unwrap_or(""))), flag_icon(pmt.get_flag(date_int)), html_string(pmt, &cell_text(&pmt.description))));
                 row += 1;
                 shade = !shade;
@@ -726,21 +771,22 @@ pub fn generate_report(db: &mut BudgetDb, start: &Cal, end: &Cal, mode: ReportMo
         // The original printed the income total in this cell in HTML mode; the port shows expenses.
         let expenses_cell = if is_excel { fmt(expenses) } else { f2html(expenses) };
         // The corrections sit in the amount columns among the payments, but out of their totals.
-        let less = |v: f64| if v == 0.0 { String::new() } else { format!("-({})", fmt(v)) };
+        let income_formula = transaction_sum('E', &active_rows);
+        let expense_formula = transaction_sum('F', &active_rows);
         let subtotal = |label: &str, into: f64, out: f64| if into == 0.0 && out == 0.0 { String::new() } else {
             format!("<TR bgcolor={bg1}><TD><TD COLSPAN=3 ALIGN=RIGHT><B>{label}:</B><TD ALIGN=RIGHT {num_attr}><B>{}</B><TD ALIGN=RIGHT {num_attr}><B>{}</B><TD ALIGN=RIGHT {num_attr}><B>{}</B></TR>\n",
                 num(into), num(out), num(snap_to_cent(into + out)))
         };
         let corrections_row = subtotal(STARTING_BALANCE, started_in, started_out) + &subtotal(BALANCE_CORRECTIONS, corrected_in, corrected_out);
-        w.write(&format!("<TR bgcolor={bg1}><TD><TD COLSPAN=3 ALIGN=RIGHT><B>Totals:</B><TD ALIGN=RIGHT {num_attr} FORMULA=\"=@sum(E{first_data_row}..E{}){}\"><B>{}</B><TD ALIGN=RIGHT {num_attr} FORMULA=\"=@sum(F{first_data_row}..F{}){}\"><B>{expenses_cell}</B><TD ALIGN=RIGHT {num_attr} FORMULA=\"=E{row}+F{row}\"><B>{}</B></TR>\n{corrections_row}<TR bgcolor={bg2}><TD><TD><TD COLSPAN=2 ALIGN=RIGHT><B>Closing balance:</B><TD ALIGN=RIGHT><B></B><TD ALIGN=RIGHT><B></B><TD ALIGN=RIGHT {num_attr} FORMULA=\"=G{}\"><B>{}</B></TR>\n",
-            row - 1, less(corrected_in + started_in), num(income), row - 1, less(corrected_out + started_out), num(income + expenses), row - 1, bal(balance)));
+        w.write(&format!("<TR bgcolor={bg1}><TD><TD COLSPAN=3 ALIGN=RIGHT><B>Totals:</B><TD ALIGN=RIGHT {num_attr}{income_formula}><B>{}</B><TD ALIGN=RIGHT {num_attr}{expense_formula}><B>{expenses_cell}</B><TD ALIGN=RIGHT {num_attr} FORMULA=\"=E{row}+F{row}\"><B>{}</B></TR>\n{corrections_row}<TR bgcolor={bg2}><TD><TD><TD COLSPAN=2 ALIGN=RIGHT><B>Closing balance:</B><TD ALIGN=RIGHT><B></B><TD ALIGN=RIGHT><B></B><TD ALIGN=RIGHT {num_attr} FORMULA=\"=G{}\"><B>{}</B></TR>\n",
+            num(income), num(income + expenses), row - 1, bal(balance)));
         if !is_excel { w.write("</TABLE>\n<P><BR></P>"); }
         row += 2 + corrections_row.matches("</TR>").count();
-        first_data_row = row + 4; // quirk: from the 2nd month on this points at the opening-balance row
         m.add(Field::Month, 1);
         // quirk: the "To" month is excluded (loop continues only while m < end)
         if !m.lt(end) { break; }
     }
+    if is_excel { w.write("</TABLE>\n"); }
     w.write("</BODY>\n</HTML>\n");
     w.out
 }
@@ -939,13 +985,11 @@ pub fn generate_monthly_calendar(db: &mut BudgetDb, start: &Cal, end: &Cal, opts
 mod tests {
     use super::*;
     use crate::bgt;
-    use std::path::Path;
 
     const DEC: i32 = 20211201;
 
     fn sample() -> BudgetDb {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../reference/sample.bgt");
-        let text = bgt::latin1_decode(&std::fs::read(p).unwrap());
+        let text = crate::fixtures::sample_text();
         let l = bgt::load_str(&text, DEC, None).unwrap_or_else(|l| panic!("{}", l.log));
         BudgetDb::from_loaded(l, &Cal::from_int(DEC), 12, false)
     }
@@ -994,7 +1038,8 @@ mod tests {
         assert!(detailed.contains("<I>Balance correction</I>") && detailed.contains("<B>Balance corrections:</B>"), "{detailed}");
         assert!(detailed.contains(&unicodish(&format!("<B>{}</B>", f2html(-1000.0)))), "{detailed}");
         let excel = generate_report(&mut db, &oct, &nov, ReportMode::Excel, &no_images);
-        assert!(excel.contains(&format!("-({})", format_frac2(st.corrections + 500.0).replace(',', ""))), "{excel}");
+        // Only row 3 is a transaction. Row 4 is the correction.
+        assert!(excel.contains("=SUM(E3:E3)\"><B>0.00</B>") && excel.contains("=SUM(F3:F3)\"><B>-1000.00</B>"), "{excel}");
         let calendar = generate_monthly_calendar(&mut db, &oct, &oct, &CalendarOptions::default(), &no_images);
         assert!(calendar.contains("Income = <B>0</B>, Expenses = <B>1,000</B> (-1,000), Balance corrections = <B>"), "{calendar}");
     }
@@ -1021,7 +1066,9 @@ mod tests {
         let detailed = generate_report(&mut db, &oct, &Cal::from_int(20261101), ReportMode::Html, &no_images);
         assert!(detailed.contains("<B>Starting balance:</B>") && detailed.contains("<B>Balance corrections:</B>"), "{detailed}");
         let excel = generate_report(&mut db, &oct, &Cal::from_int(20261201), ReportMode::Excel, &no_images);
-        assert!(excel.contains("-(5000.00)") && excel.contains("-(-500.00)"), "{excel}");
+        // Neither the opening checkpoint nor the later correction is income or spending.
+        assert!(excel.contains("=SUM(E3:E3)\"><B>0.00</B>") && excel.contains("=SUM(F3:F3)\"><B>-1000.00</B>"), "{excel}");
+        assert!(excel.contains("<B>5000.00</B>") && excel.contains("<B>-500.00</B>"), "{excel}");
         let calendar = generate_monthly_calendar(&mut db, &oct, &oct, &CalendarOptions::default(), &no_images);
         assert!(calendar.contains("Starting balance = <B>5,000</B>, Balance corrections = <B>-500</B>"), "{calendar}");
     }
@@ -1058,7 +1105,7 @@ mod tests {
         assert_eq!(amount2html(-1234.5, None, NORMAL_COLORS, true), "<FONT color=red>-1,234<small>.50</small></font>");
         assert_eq!(amount2html(100.0, Some("tamt"), NORMAL_COLORS, false), "<FONT color=black class='tamt'>100</font>");
         assert_eq!(amount2html(-0.0, None, NORMAL_COLORS, true), "<FONT color=black>0<small>.00</small></font>");
-        assert_eq!(f2html_no_zero(0.99, true), "");
+        assert_eq!(f2html_no_zero(0.99, true), f2html(0.99));
         assert_eq!(f2html_no_zero(-1.5, false), "<FONT color=red>-2</font>");
         assert_eq!(escape_html_text("a<b & \"c\" 'd' \u{e9} \u{2603}"), "a&lt;b &amp; &quot;c&quot; &#39;d&#39; \u{e9} &#x2603;");
         assert_eq!(escape_html_text(""), "");
@@ -1118,6 +1165,18 @@ mod tests {
     }
 
     #[test]
+    fn spreadsheet_displays_real_totals_without_formula_support_or_income() {
+        let mut st = Stats { start: Cal::from_int(DEC), end: Cal::from_int(20211231), ..Default::default() };
+        let empty = generate_excel_stats_report(&st);
+        assert!(!empty.contains("0.001") && !empty.contains("100.00") && !empty.contains("/B2*"));
+        st.total_expense = -45.0;
+        let expenses = generate_excel_stats_report(&st);
+        assert!(expenses.contains(">-45.00<TD"));
+        assert!(expenses.contains(&unicodish("FORMULA='=B4/B2*100.0'>100.00")));
+        assert!(!expenses.contains("0.001") && !expenses.contains(">?"));
+    }
+
+    #[test]
     fn excel_stats_report_dec_2021() {
         let mut db = sample();
         let st = calc_statistics(&mut db, &Cal::from_int(DEC), 1, true, None);
@@ -1125,13 +1184,13 @@ mod tests {
         let s = excel_number_style();
         assert!(html.starts_with(&unicodish("<HTML>\n<HEAD>\n\t<TITLE>Budget Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n<style type=\"text/css\">\nBODY { font: 10px Arial, Helvetica, sans-serif; }\nP, TD, TH, UL, DIV, .yspgen { font: 12px Arial, Helvetica, sans-serif; }\n</style>\n<TABLE BORDER=0 CELLSPACING=2>\n<CAPTION>Budget from <B>01-Dec-2021</B> to <B>31-Dec-2021</B></CAPTION>\n<TR bgcolor=eeEEee><TD><B>Description</B><TD ALIGN=RIGHT><B>Amount</B><TD ALIGN=RIGHT><B>%</B><TD ALIGN=RIGHT><B>&#43;&#47;&#45;</B>")));
         // incomeVec = [(Uncategorized-Income), Salary] -> Total Expenses on row 6
-        assert!(html.contains(&unicodish(&format!("<TR><TD><B>Disposable Income:</B><TD ALIGN=RIGHT {s} FORMULA='=B3+B6'>0.001<TD ALIGN=RIGHT {s} FORMULA='=B2/B3*100'>?\n<TD ALIGN=RIGHT>\n"))));
-        assert!(html.contains(&unicodish(&format!("<TR><TD><B>Total Income:</B><TD ALIGN=RIGHT {s} FORMULA=\"=+B4\" >0.001<TD ALIGN=RIGHT {s}>100.00\n<TD ALIGN=RIGHT><FONT COLOR=aaAAaa>0.00</FONT>\n"))));
-        assert!(html.contains(&unicodish(&format!("<TR><TD>&nbsp;&nbsp;&nbsp;(Uncategorized-Income)<TD ALIGN=RIGHT {s} FORMULA='=SUM(B5..B5)'>3,000.00<TD ALIGN=RIGHT {s}FORMULA='=B4/B3*100.0'>?\n"))));
-        assert!(html.contains(&unicodish(&format!("<TR><TD>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;   Salary<TD ALIGN=RIGHT {s}>3,000.00<TD ALIGN=RIGHT {s}FORMULA='=B5/B3*100.0'>?\n"))));
+        assert!(html.contains(&unicodish(&format!("<TR><TD><B>Disposable Income:</B><TD ALIGN=RIGHT {s} FORMULA='=B3+B6'>-30.00<TD ALIGN=RIGHT {s}FORMULA='=B2/B3*100.0'>-1.00\n<TD ALIGN=RIGHT>\n"))));
+        assert!(html.contains(&unicodish(&format!("<TR><TD><B>Total Income:</B><TD ALIGN=RIGHT {s} FORMULA=\"=+B4\" >3,000.00<TD ALIGN=RIGHT {s}>100.00\n<TD ALIGN=RIGHT><FONT COLOR=aaAAaa>0.00</FONT>\n"))));
+        assert!(html.contains(&unicodish(&format!("<TR><TD>&nbsp;&nbsp;&nbsp;(Uncategorized-Income)<TD ALIGN=RIGHT {s} FORMULA='=SUM(B5:B5)'>3,000.00<TD ALIGN=RIGHT {s}FORMULA='=B4/B3*100.0'>100.00\n"))));
+        assert!(html.contains(&unicodish(&format!("<TR><TD>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;   Salary<TD ALIGN=RIGHT {s}>3,000.00<TD ALIGN=RIGHT {s}FORMULA='=B5/B3*100.0'>100.00\n"))));
         // expenseVec = [Uncat-Exp(7) + 5 leaves, Auto(13) + 3, Utilities(17) + 2]
-        assert!(html.contains(&unicodish(&format!("<TR><TD><B>Total Expenses:</B><TD ALIGN=RIGHT {s} FORMULA=\"=+B7+B13+B17\" >0.001<TD ALIGN=RIGHT {s}FORMULA='=B6/B3*100.0'>?\n"))));
-        assert!(html.contains(&unicodish(&format!("(Uncategorized-Expenses)<TD ALIGN=RIGHT {s} FORMULA='=SUM(B8..B12)'>-2,300.00"))));
+        assert!(html.contains(&unicodish(&format!("<TR><TD><B>Total Expenses:</B><TD ALIGN=RIGHT {s} FORMULA=\"=+B7+B13+B17\" >-3,030.00<TD ALIGN=RIGHT {s}FORMULA='=B6/B3*100.0'>-101.00\n"))));
+        assert!(html.contains(&unicodish(&format!("(Uncategorized-Expenses)<TD ALIGN=RIGHT {s} FORMULA='=SUM(B8:B12)'>-2,300.00"))));
         assert!(html.ends_with("</TABLE></HTML>"));
     }
 
@@ -1292,7 +1351,11 @@ mod tests {
         // 0.1 added ten times is 0.9999999999999999: still a dollar in the Month-by-Month cells
         let ten_pennies: f64 = (0..10).map(|_| -0.1).sum();
         assert!(!f2html_no_zero(ten_pennies, true).is_empty());
-        assert!(f2html_no_zero(0.99, true).is_empty() && f2html_no_zero(-0.994, true).is_empty());
+        assert_eq!(f2html_no_zero(-0.994, true), f2html(-0.99));
+        assert_eq!(f2html_no_zero(0.01, true), f2html(0.01));
+        assert!(f2html_no_zero(-0.004, true).is_empty());
+        assert!(f2html_no_zero(0.49, false).is_empty());
+        assert_eq!(f2html_no_zero(-0.50, false), "<FONT color=red>-1</font>");
         // whole-dollar print: red exactly when a minus is printed
         assert!(amount2html(-0.4, None, NORMAL_COLORS, false).contains("color=red"));
         assert!(amount2html(0.4, None, NORMAL_COLORS, false).contains("color=black"));
@@ -1317,6 +1380,28 @@ mod tests {
         assert_eq!(truncate_to_cents(3.339), 3.33);
         assert_eq!(truncate_to_cents(-3.339), -3.33);
         assert_eq!(truncate_to_cents(0.0), 0.0);
+    }
+
+    #[test]
+    fn monthly_totals_exclude_disabled_entries_and_balance_corrections() {
+        let start = Cal::from_int(20261001);
+        let end = Cal::from_int(20261101);
+        let mut db = BudgetDb::new(&start, 12, false);
+        let empty = generate_report(&mut db, &start, &end, ReportMode::Excel, &no_images);
+        assert_eq!(empty.matches("FORMULA=\"=0\"").count(), 2);
+        for (date, disabled) in [(20261001, false), (20261002, true), (20261004, false)] {
+            let mut payment = Payment::new(date);
+            payment.description = format!("Test {date}");
+            payment.disabled = disabled;
+            payment.amount = -0.75;
+            payment.n_pays = 1;
+            db.add(payment);
+        }
+        db.update_adjustment(&Cal::from_int(20261003), 75.0);
+        let excel = generate_report(&mut db, &start, &end, ReportMode::Excel, &no_images);
+        assert!(excel.contains(&unicodish("=SUM(F3:F3,F6:F6)\"><B>-1.50</B>")), "{excel}");
+        assert!(excel.contains(&unicodish("=SUM(E3:E3,E6:E6)\"><B>0.00</B>")), "{excel}");
+        assert!(transaction_sum('E', &[(1, 5); 256]).is_empty());
     }
 
     #[test]
@@ -1397,16 +1482,16 @@ mod tests {
         }
         assert_eq!(excel.matches("+E").count(), trans.len());
         let last = trans.len() + 2;
-        assert!(excel.contains(&unicodish(&format!("<B>Totals:</B><TD ALIGN=RIGHT  LOTUS_FORMAT=\"Fixed;2\" STYLE=\"vnd.ms-excel.numberformat:###0.00\"  FORMULA=\"=@sum(E3..E{last})\"><B>3000.00</B><TD ALIGN=RIGHT  LOTUS_FORMAT=\"Fixed;2\" STYLE=\"vnd.ms-excel.numberformat:###0.00\"  FORMULA=\"=@sum(F3..F{last})\"><B>-3030.00</B><TD ALIGN=RIGHT  LOTUS_FORMAT=\"Fixed;2\" STYLE=\"vnd.ms-excel.numberformat:###0.00\"  FORMULA=\"=E{}+F{}\"><B>-30.00</B></TR>\n", last + 1, last + 1))));
+        assert!(excel.contains(&unicodish(&format!("<B>Totals:</B><TD ALIGN=RIGHT  LOTUS_FORMAT=\"Fixed;2\" STYLE=\"vnd.ms-excel.numberformat:###0.00\"  FORMULA=\"=SUM(E3:E{last})\"><B>3000.00</B><TD ALIGN=RIGHT  LOTUS_FORMAT=\"Fixed;2\" STYLE=\"vnd.ms-excel.numberformat:###0.00\"  FORMULA=\"=SUM(F3:F{last})\"><B>-3030.00</B><TD ALIGN=RIGHT  LOTUS_FORMAT=\"Fixed;2\" STYLE=\"vnd.ms-excel.numberformat:###0.00\"  FORMULA=\"=E{}+F{}\"><B>-30.00</B></TR>\n", last + 1, last + 1))));
         assert!(excel.contains("<font color=red>&#x26A0</font> Hydro"));
-        assert!(!excel.contains("</TABLE>"));
+        assert_eq!(excel.matches("</TABLE>").count(), 1);
         assert!(excel.ends_with(&unicodish("</BODY>\n</HTML>\n")));
 
         // HTML mode: the Expenses total cell shows the expenses total (the original repeated income)
         // (HTML mode counts the opening balance as 4 rows, so the data rows are 4..=n+3 while firstDataRow stays 3)
         let html = generate_report(&mut db, &start, &end, ReportMode::Html, &no_images);
         let lh = last + 1;
-        assert!(html.contains(&unicodish(&format!("FORMULA=\"=@sum(E3..E{lh})\"><B>{0}</B><TD ALIGN=RIGHT  LOTUS_FORMAT=\"Fixed;2\"  FORMULA=\"=@sum(F3..F{lh})\"><B>{3}</B><TD ALIGN=RIGHT  LOTUS_FORMAT=\"Fixed;2\"  FORMULA=\"=E{1}+F{1}\"><B>{2}</B>", f2html(3000.0), lh + 1, f2html(-30.0), f2html(-3030.0)))));
+        assert!(html.contains(&unicodish(&format!("FORMULA=\"=SUM(E4:E{lh})\"><B>{0}</B><TD ALIGN=RIGHT  LOTUS_FORMAT=\"Fixed;2\"  FORMULA=\"=SUM(F4:F{lh})\"><B>{3}</B><TD ALIGN=RIGHT  LOTUS_FORMAT=\"Fixed;2\"  FORMULA=\"=E{1}+F{1}\"><B>{2}</B>", f2html(3000.0), lh + 1, f2html(-30.0), f2html(-3030.0)))));
         assert!(html.contains(&unicodish(" FORMULA=\"=G3+E4+F4\"")) && !html.contains(&unicodish(" FORMULA=\"=G2+E3+F3\"")));
         assert!(html.contains(&unicodish("</TABLE>\n<P><BR></P>")));
         assert_eq!(html.matches("<CAPTION>").count(), 1);

@@ -42,7 +42,7 @@ pub fn share_cell(p: Option<f64>, signed: bool) -> String {
 /// formatter would not print as zero (`format_frac0` rounds `|v|` itself; `format_frac2` rounds at
 /// two decimals, and no double below 0.005 has a `*100` product that rounds up to a half).
 pub fn is_negative(v: f64, decimals: bool) -> bool {
-    if !(v < 0.0) { return false; }  // NaN formats without a sign, like the formatters
+    if v >= 0.0 || v.is_nan() { return false; }  // NaN formats without a sign, like the formatters
     let scale = if decimals { 100.0 } else { 1.0 };
     (v.abs() * scale).round() != 0.0
 }

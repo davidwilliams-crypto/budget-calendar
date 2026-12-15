@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.13.0] - 2026-12-15
+
+- **Protect a Windows budget.** File → Save encrypted as… creates a password-protected file and switches to it after a successful save. The original file and its older backups keep their existing protection.
+- **Safer saving and recovery.** Saves check for changes on disk before replacing a file. The newest ten backups and the first copy of each of the last 30 days are kept. Cleanup leaves edited copies and backups from earlier versions alone.
+- **Clearer desktop controls.** Compact windows show the current file or household and its sync status. Escape clears a focused search, switching budgets resets filters, and the date picker waits for a completed year.
+- **More accurate reports.** Month-by-month reports show small amounts when cents are enabled. Spreadsheet totals exclude disabled entries and balance corrections and remain readable in viewers that ignore formulas.
+- **Easier phone editing.** Today shows the starting balance action and can show more upcoming entries. Calendar navigation, keyboard focus, contrast and small-screen dialogs are improved. Closing an edited form asks before discarding the draft.
+- **Review before replacing changes.** The phone shows which entries, notes and balances would change during a restore or sync conflict. Undo keeps unrelated changes from another device.
+- **Protected offline work.** Phones encrypt pending changes, conflict copies and undo history in device storage. Sync checks the signed-in account and verifies the exact edit before removing it from the queue. The Windows app recovers an interrupted household cache update.
+- **Household access.** Creating a household saves its wrapped passcode with the budget. Passcode changes require proof of access. The phone verifies access before showing the recovery key, and Windows asks for confirmation before copying it. Standalone exports from shared budgets default to password protection.
+- Incomplete files, oversized schedules and invalid service replies produce clearer errors. The release updates desktop dependencies and requires Node.js 24.24.0 or later in the 24.x series for hosting. Development mode is restricted to local testing.
+
 ## [0.12.0] - 2026-11-27
 
 - The mobile calendar has previous and next month controls and a readable closing balance for the selected day. Wider screens also show balances throughout the month grid.

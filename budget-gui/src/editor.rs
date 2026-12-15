@@ -377,7 +377,7 @@ impl PaymentEditor {
         let mut enter = false;
         let mut apply = false;
         egui::Modal::new(egui::Id::new("payment_editor")).frame(t.card()).show(ctx, |ui| {
-            ui.set_width(560.0_f32.min((ctx.screen_rect().width() - 64.0).max(240.0)));
+            ui.set_width(560.0_f32.min((ctx.content_rect().width() - 64.0).max(240.0)));
             ui.spacing_mut().item_spacing = egui::vec2(8.0, FIELD_GAP);
             ui.heading(if self.payment_id.is_some() { "Edit payment" } else { "Add payment" });
             ui.label(RichText::new(match (self.payment_id, self.split_date) {
@@ -391,7 +391,7 @@ impl PaymentEditor {
             let reserved_height = if self.error.is_some() { 320.0 } else { 250.0 } + pinned;
             ScrollArea::vertical().id_salt("payment_editor_scroll")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .max_height((ctx.screen_rect().height() - reserved_height).max(160.0)).show(ui, |ui| {
+                .max_height((ctx.content_rect().height() - reserved_height).max(160.0)).show(ui, |ui| {
                 form_section(ui, "Payment details", t, |ui| {
                     let response = text_field(ui, "Description", &mut self.description, "e.g. Rent or salary", t);
                     enter |= submitted(ui, &response);
@@ -566,7 +566,7 @@ impl TransactionEditor {
         let (ignore_pointer, refocus) = self.guard.update(ctx);
         egui::Modal::new(egui::Id::new("transaction_editor")).frame(t.card()).show(ctx, |ui| {
             if ignore_pointer { ui.disable(); }
-            ui.set_width(520.0_f32.min((ctx.screen_rect().width() - 64.0).max(240.0)));
+            ui.set_width(520.0_f32.min((ctx.content_rect().width() - 64.0).max(240.0)));
             ui.spacing_mut().item_spacing = egui::vec2(8.0, FIELD_GAP);
             ui.horizontal(|ui| {
                 ui.heading("Edit transaction");
@@ -576,7 +576,7 @@ impl TransactionEditor {
             let reserved_height = if self.error.is_some() { 360.0 } else { 290.0 };
             ScrollArea::vertical().id_salt("transaction_editor_scroll")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .max_height((ctx.screen_rect().height() - reserved_height).max(160.0)).show(ui, |ui| {
+                .max_height((ctx.content_rect().height() - reserved_height).max(160.0)).show(ui, |ui| {
                 form_section(ui, "Transaction details", t, |ui| {
                     let response = amount_field(ui, &mut self.amount, &mut self.amount_kind, t);
                     enter |= submitted(ui, &response);
@@ -680,7 +680,7 @@ pub(crate) fn dialog_footer(ui: &mut egui::Ui, primary: &str, destructive: Optio
 }
 /// Escape cancels a dialog, unless a popup (combo box, date picker) is open and should close first.
 pub(crate) fn dialog_escape(ctx: &egui::Context) -> bool {
-    !ctx.memory(|m| m.any_popup_open()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
 /// Swallows the second click of the double-click whose first click opened a dialog. Without it the
 /// second click lands on whatever control the modal placed under the pointer (e.g. Delete).
@@ -822,13 +822,13 @@ fn date_field(ui: &mut egui::Ui, label: &str, id: &str, value: &mut String, pick
     let popup_id = ui.make_persistent_id(id);
     if button.clicked() {
         *picker = Some(DatePicker::new(value, fallback, sunday_first));
-        ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+        egui::Popup::toggle_id(ui.ctx(), popup_id);
     }
-    egui::popup::popup_below_widget(ui, popup_id, &button, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+    egui::Popup::from_response(&button).id(popup_id).open_memory(None).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         if let Some(picker) = picker {
             if let Some(date) = date_picker(ui, picker, value, t) {
                 *value = sdate(date);
-                ui.memory_mut(|memory| memory.close_popup());
+                egui::Popup::close_id(ui.ctx(), popup_id);
             }
         }
     });

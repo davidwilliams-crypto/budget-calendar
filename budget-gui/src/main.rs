@@ -11,6 +11,7 @@ mod date_watch;
 mod document;
 mod editor;
 mod file_probe;
+mod file_password;
 mod names;
 mod payment_list;
 mod refresh;
@@ -31,6 +32,7 @@ use egui_phosphor::regular as ph;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
 
 use theme::{alpha, tint, ts, Tokens, CAPTION, ICON, SECTION, SEMI, SP1, SP2, SP3, SP4, TITLE};
@@ -214,6 +216,10 @@ struct PasswordPrompt {
     has_backup: bool,
 }
 
+impl Drop for PasswordPrompt {
+    fn drop(&mut self) { self.typed.zeroize(); }
+}
+
 /// Whether a budget that parsed can be trusted to be whole.
 #[derive(Clone, Copy, PartialEq)]
 enum Completeness {
@@ -255,7 +261,8 @@ fn encrypted_line(path: &Path, restore_to: Option<&Path>) -> String {
 
 /// `2026-10-30 14:05:09`, local time. Seconds tell apart quick saves.
 fn backup_time(backup: &bgt::Backup) -> String {
-    backup.modified.map_or_else(|| "Unknown date".to_string(), |time| chrono::DateTime::<chrono::Local>::from(time).format("%Y-%m-%d %H:%M:%S").to_string())
+    backup.modified.and_then(|time| jiff::Timestamp::try_from(time).ok())
+        .map_or_else(|| "Unknown date".to_string(), |time| time.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 fn file_size(bytes: u64) -> String {
@@ -286,11 +293,8 @@ fn load_budget(read: &file_probe::Reader, path: &Path, bytes: Option<Vec<u8>>, p
         cut_short = loaded.missing_end_marker;
         // A malformed file must surface as an error banner, never take the whole app down.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut db = BudgetDb::from_loaded(loaded, &cur, s.future_months, s.unlimited_history);
-            // One "today" for the grid and the tentative scheduler (--today included).
-            if db.today != s.today { db.today = s.today; db.rebuild_db(&cur, s.future_months, s.unlimited_history); }
-            db
-        })).map_err(|_| "This budget file could not be built: it contains values the schedule engine cannot handle.".to_string())
+            BudgetDb::try_from_loaded_with_today(loaded, &cur, s.future_months, s.unlimited_history, s.today)
+        })).map_err(|_| "This budget file could not be built. Check the schedule dates and amounts.".to_string())?
     });
     match built {
         Ok(mut db) => {
@@ -375,6 +379,7 @@ struct Dialogs {
     save_error: Option<String>,
     /// An encrypted budget waiting for its password.
     password: Option<PasswordPrompt>,
+    encrypt: Option<file_password::SaveEncrypted>,
     /// A budget that may be cut short, waiting for the user's decision.
     incomplete: Option<IncompleteBudget>,
     restore: Option<RestoreDialog>,
@@ -389,7 +394,7 @@ impl Dialogs {
     /// The kinds of the open dialogs.
     fn open(&self) -> impl Iterator<Item = DialogKind> {
         // `save_error` is the text of the unsaved-changes prompt, not a dialog of its own.
-        let Dialogs { payment_editor, transaction_editor, balance_editor, day, confirm_delete, pending, password, incomplete, restore, recovery, about, legend, shortcuts, save_error: _ } = self;
+        let Dialogs { payment_editor, transaction_editor, balance_editor, day, confirm_delete, pending, password, encrypt, incomplete, restore, recovery, about, legend, shortcuts, save_error: _ } = self;
         [
             (payment_editor.is_some(), DialogKind::Draft),
             (transaction_editor.is_some(), DialogKind::Draft),
@@ -397,7 +402,7 @@ impl Dialogs {
             (day.is_some(), DialogKind::Other),
             (confirm_delete.is_some(), DialogKind::Other),
             (pending.is_some(), DialogKind::Other),
-            (password.is_some(), DialogKind::Other),
+            (password.is_some() || encrypt.is_some(), DialogKind::Other),
             (incomplete.is_some(), DialogKind::Other),
             (restore.is_some(), DialogKind::Other),
             (recovery.is_some(), DialogKind::Other),
@@ -539,7 +544,7 @@ impl App {
                 app.banner = Some(Banner { text: format!("No file was found at {}.", p.display()), details: None, ..Banner::load_failure(&p, "") });
                 app.offer_recovery(&p, None);
             }
-        } else if let Some(f) = app.cfg.last_file_name.clone() {
+        } else if let Some(f) = app.cfg.last_file_name.clone().filter(|_| app.screenshot.is_none()) {
             // The last budget may sit on an unreachable share, whose check blocks for ~20 s: look for
             // it off the UI thread and open it when it turns up (see `finish_auto_open`).
             let p = resolve_path(Path::new(f.trim()));
@@ -680,6 +685,7 @@ impl App {
     /// Drops the open budget and its editors; the window shows the empty state. The closed budget is
     /// not reopened at the next start.
     fn close_budget(&mut self) {
+        self.reset_searches();
         self.journal.clear();
         self.sharing.disconnect();
         // A close requested while another budget is still being read wins over that open.
@@ -687,7 +693,7 @@ impl App {
         self.auto_open = None;
         self.db = None;
         self.file = None;
-        self.password = None;
+        self.password.zeroize();
         self.saved_bytes = None;
         self.dirty = false;
         self.undo = undo::History::default();
@@ -703,7 +709,6 @@ impl App {
         self.payment_list.selected = None;
         // The empty state has no Payments page: its toolbar and a pending search focus would be stale.
         self.show_payments = false;
-        self.payment_list.focus_search = false;
         self.banner = None;
         self.dialogs.save_error = None;
         self.title_dirty = true;
@@ -795,7 +800,10 @@ impl App {
         if let Loaded::Budget(db, ..) | Loaded::Restored { db, .. } = &mut loaded {
             if settings != self.load_settings() {
                 db.today = self.today;
-                db.rebuild_db(&self.cur, self.cfg.future_n_months, self.cfg.unlimited_history);
+                if let Err(e) = db.try_rebuild_db(&self.cur, self.cfg.future_n_months, self.cfg.unlimited_history) {
+                    self.fail(e);
+                    return;
+                }
             }
         }
         self.apply_loaded(&path, password, loaded, quiet);
@@ -804,7 +812,7 @@ impl App {
     /// Reads and builds `path` on this thread: at startup, before the window is shown.
     fn load(&mut self, path: &Path, password: Option<&str>) {
         let path = &resolve_path(path);
-        let read: file_probe::Reader = Arc::new(|path: &Path| std::fs::read(path));
+        let read: file_probe::Reader = Arc::new(bgt::read_file_bytes);
         let loaded = load_budget(&read, path, None, password, self.load_settings());
         self.apply_loaded(path, password.map(str::to_string), loaded, false);
     }
@@ -930,12 +938,26 @@ impl App {
     }
 
     /// Makes `db` the open budget at `path`, replacing the one in the window.
+    fn reset_searches(&mut self) {
+        self.focus_filter = false;
+        self.filter_text.zeroize();
+        self.filter = None;
+        self.filter_error = None;
+        self.payment_list = payment_list::PaymentList::default();
+    }
+
     fn adopt(&mut self, db: BudgetDb, path: &Path, password: Option<String>, baseline: Option<Vec<u8>>) {
+        // Keep a command-line search on the first open. A different document
+        // starts unfiltered, including its separate payment library.
+        if self.db.is_some() && self.file.as_deref() != Some(path) {
+            self.reset_searches();
+        }
         self.journal.clear();
         self.sharing.disconnect();
         self.db = Some(db);
         self.generation += 1;
         self.file = Some(path.to_path_buf());
+        self.password.zeroize();
         self.password = password;
         self.saved_bytes = baseline;
         self.dialogs.payment_editor = None;
@@ -966,19 +988,26 @@ impl App {
         let dialog = rfd::FileDialog::new().add_filter("Budget", &["bgt"])
             .set_file_name(self.file.as_deref().map(file_name).unwrap_or_else(|| "budget.bgt".into()));
         let Some(path) = dialog.save_file() else { return false };
-        let path = with_bgt_extension(path);
-        let expected = match self.save_as_baseline(&path) {
+        let (path, expected) = match self.save_as_target(path) {
             Ok(expected) => expected,
             Err(e) => { self.dialogs.save_error = Some(e.clone()); self.fail(e); return false; }
         };
         self.save_to(&path, expected.as_deref())
     }
 
+    /// A picker can only confirm overwriting the path actually selected.
+    /// If adding .bgt changes it, publish as new even if that file now exists.
+    fn save_as_target(&self, selected: PathBuf) -> Result<(PathBuf, Option<Vec<u8>>), String> {
+        let path = with_bgt_extension(selected.clone());
+        let expected = if selected == path { self.save_as_baseline(&path)? } else { None };
+        Ok((path, expected))
+    }
+
     /// The bytes a Save as destination must still hold: the open file keeps its
     /// opened snapshot however its path is spelled, so external changes are refused.
     fn save_as_baseline(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
         if self.file.as_deref().is_some_and(|f| same_file(f, path)) { return Ok(self.saved_bytes.clone()); }
-        match std::fs::read(path) {
+        match bgt::read_file_bytes(path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("Unable to inspect the destination: {e}")),
@@ -1009,24 +1038,29 @@ impl App {
         let Some(db) = &self.db else { return false };
         match document::save_checked(db, path, self.password.as_deref(), expected) {
             Ok(bytes) => {
-                // Save as leaves the edits safe under the new name, so neither name needs a copy.
-                if let Some(previous) = self.file.replace(path.to_path_buf()) { self.forget_copy(&previous); }
-                self.forget_copy(path);
-                if let Some(db) = &mut self.db { db.file_name = Some(path.display().to_string()); }
-                self.saved_bytes = Some(bytes);
-                self.dirty = false;
-                self.undo.mark_saved();
-                // The edits just saved must not make a background open that is pending ask again.
-                if let Some(opening) = &mut self.opening { opening.edits = self.edits; }
-                self.title_dirty = true;
-                self.banner = None;
-                self.dialogs.save_error = None;
-                self.remember_file(path);
-                self.notify(format!("Saved {}", file_name(path)));
+                self.did_save(path, bytes);
                 true
             }
             Err(e) => { self.dialogs.save_error = Some(e.clone()); self.fail(e); false }
         }
+    }
+
+    /// The write succeeded and every further save now goes to this path.
+    fn did_save(&mut self, path: &Path, bytes: Vec<u8>) {
+        // Save as leaves the edits safe under the new name, so neither name needs a copy.
+        if let Some(previous) = self.file.replace(path.to_path_buf()) { self.forget_copy(&previous); }
+        self.forget_copy(path);
+        if let Some(db) = &mut self.db { db.file_name = Some(path.display().to_string()); }
+        self.saved_bytes = Some(bytes);
+        self.dirty = false;
+        self.undo.mark_saved();
+        // The edits just saved must not make a background open that is pending ask again.
+        if let Some(opening) = &mut self.opening { opening.edits = self.edits; }
+        self.title_dirty = true;
+        self.banner = None;
+        self.dialogs.save_error = None;
+        self.remember_file(path);
+        self.notify(format!("Saved {}", file_name(path)));
     }
 
     fn go(&mut self, months: i32) {
@@ -1034,18 +1068,24 @@ impl App {
         target.add(Field::Month, months);
         // The schedule covers years 1000..=9999: the arrows and keys stop there like the year box.
         if !(budget_core::date::YEAR_MIN..=budget_core::date::YEAR_MAX).contains(&target.year()) { return; }
-        self.cur = target;
-        self.cur.set_day_one();
+        self.go_to_month(target);
+    }
+
+    fn go_to_month(&mut self, mut target: Cal) {
+        target.set_day_one();
         if let Some(db) = &mut self.db {
-            if !db.is_month_available(&self.cur) {
-                db.rebuild_db(&self.cur, self.cfg.future_n_months, self.cfg.unlimited_history);
+            if !db.is_month_available(&target) {
+                if let Err(message) = db.navigate_to_month(&target, self.cfg.future_n_months, self.cfg.unlimited_history) {
+                    self.fail(message);
+                    return;
+                }
             }
         }
+        self.cur = target;
     }
 
     fn go_today(&mut self) {
-        self.cur = Cal::from_int(self.today);
-        self.go(0);
+        self.go_to_month(Cal::from_int(self.today));
     }
 
     fn set_filter(&mut self) {
@@ -1107,9 +1147,29 @@ impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
         let t = self.t.clone();
         ui.spacing_mut().item_spacing.y = SP1;
-        // Room for the file name: what is left after the brand, the status pill and the right-hand actions.
-        // The "Unsaved changes" pill is 61 px wider than "Saved".
-        let name_w = (ui.available_width() - 925.0 - if self.dirty { 62.0 } else { 0.0 }).clamp(0.0, 300.0);
+        // Preserve the active document and version even at the minimum window size.
+        // Compact action captions make room for a readable, bounded household/file name.
+        let width = ui.available_width();
+        let compact = self.db.is_some() && width < 1040.0;
+        let reserved = if compact { 742.0 } else if self.dirty || self.sharing.document.is_some() { 987.0 } else { 925.0 };
+        let name_w = (width - reserved).clamp(0.0, 300.0);
+        let shared = self.sharing.document.as_ref();
+        let (status, detail, attention) = if self.dirty {
+            (if compact { "Unsaved" } else { "Unsaved changes" }, "Press Ctrl+S to save your changes", true)
+        } else if shared.is_some_and(|doc| doc.conflict.is_some()) {
+            ("Conflict", "Review both versions before synchronizing", true)
+        } else if shared.is_some() && self.sharing.sync_error.is_some() {
+            ("Sync issue", "Open Shared budget to review the problem", true)
+        } else if shared.is_some_and(|doc| !doc.pending.is_empty()) {
+            ("Queued", "Saved on this device. Waiting for household sync.", true)
+        } else if shared.is_some() {
+            ("Synced", "This device has no changes waiting to sync", false)
+        } else {
+            ("Saved", "Everything is saved to disk", false)
+        };
+        let current = self.file.as_deref().map(|path| (ph::FILE_TEXT, file_name(path), path.display().to_string()))
+            .or_else(|| shared.map(|doc| (ph::USERS, doc.working.name.clone(), format!("Shared household · {}", doc.working.name))));
+        let is_shared = shared.is_some();
         let brand = self.brand_texture.get_or_insert_with(|| {
             let icon = app_icon();
             ui.ctx().load_texture("budget-calendar-brand",
@@ -1123,85 +1183,98 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = SP2;
                 // brand > file > actions: the title is the largest, the version chip the quietest.
-                ui.label(RichText::new("Budget Calendar").size(18.0).family(egui::FontFamily::Name("semi".into())).color(t.text));
+                ui.label(RichText::new(if compact { "Budget" } else { "Budget Calendar" }).size(18.0).family(egui::FontFamily::Name("semi".into())).color(t.text)).on_hover_text("Budget Calendar");
                 if ui.add(Button::new(RichText::new(format!("v{}", version::VERSION)).text_style(ts(CAPTION)).color(t.text_muted)).frame(false))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Current version and change history").clicked() { self.dialogs.about = true; }
                 // With no file open the slot stays empty.
-                if let Some(path) = self.file.as_deref() {
-                    let full = path.display().to_string();
-                    ui.label(RichText::new(ph::FILE_TEXT).text_style(ts(ICON)).color(t.text_muted)).on_hover_text(&full);
+                if let Some((icon, name, full)) = current {
+                    ui.label(RichText::new(icon).text_style(ts(ICON)).color(t.text_muted)).on_hover_text(&full);
                     if name_w >= 60.0 {
                         let label = ui.scope(|ui| {
                             ui.set_max_width(name_w);
-                            ui.add(egui::Label::new(RichText::new(file_name(path)).text_style(ts(SEMI)).color(t.text)).truncate())
+                            ui.add(egui::Label::new(RichText::new(name).text_style(ts(SEMI)).color(t.text)).truncate())
                         }).inner;
                         label.on_hover_text(&full);
                     }
                 }
                 if self.db.is_some() {
-                    let (text, dot) = if self.dirty { ("Unsaved changes", t.important) }
-                        else if self.sharing.document.as_ref().is_some_and(|d| d.conflict.is_some()) { ("Sync conflict", t.important) }
-                        else if self.sharing.document.as_ref().is_some_and(|d| !d.pending.is_empty()) { ("Saved on device", t.important) }
-                        else { ("Saved", t.positive) };
-                    theme::status_pill(ui, text, dot, self.dirty, &t)
-                        .on_hover_text(if self.dirty { "Press Ctrl+S to save your changes" } else { "Everything is saved to disk" });
+                    let dot = if attention { t.important } else { t.positive };
+                    let pill = theme::status_pill(ui, status, dot, attention, &t);
+                    if is_shared {
+                        let action = pill.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("{detail}\nOpen Shared budget"));
+                        accessible_name(ui.ctx(), &action, &format!("{status}. Open Shared budget."));
+                        theme::focus_ring(ui, &action, &t);
+                        if action.clicked() { self.sharing.open = true; }
+                    } else {
+                        pill.on_hover_text(detail);
+                    }
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // With no budget there is nothing to add or save: the empty state offers New and Open… instead.
                 if self.db.is_some() {
-                    if theme::primary_button(ui, format!("{}  New payment", ph::PLUS), &t).on_hover_text("Add a one-time or repeating payment · Ctrl+N").clicked() { self.new_payment(self.today); }
-                    let label = format!("{}  Save changes", ph::FLOPPY_DISK);
+                    let caption = if compact { "Payment" } else { "New payment" };
+                    let add = theme::primary_button(ui, format!("{}  {caption}", ph::PLUS), &t)
+                        .on_hover_text("Add a one-time or repeating payment · Ctrl+N");
+                    accessible_name(ui.ctx(), &add, "New payment");
+                    if add.clicked() { self.new_payment(self.today); }
+                    let label = format!("{}  {}", ph::FLOPPY_DISK, if compact { "Save" } else { "Save changes" });
                     if self.dirty {
                         // Raised to the accent only while there is something to save.
                         if theme::accent_outline_button(ui, label, &t).on_hover_text("Save your budget · Ctrl+S").clicked() { self.save(); }
                     } else {
-                        ui.add_enabled_ui(false, |ui| { theme::secondary_button(ui, label, &t).on_disabled_hover_text("Everything is saved"); });
+                        ui.add_enabled_ui(false, |ui| { theme::secondary_button(ui, label, &t).on_disabled_hover_text(detail); });
                     }
                 }
-                ui.menu_button("File", |ui| {
+                theme::menu(ui, "File", |ui| {
                     ui.set_min_width(210.0);
-                    if menu_item(ui, "Open budget…", "Ctrl+O").clicked() { ui.close_menu(); self.open_dialog(); }
-                    if ui.button("New budget…").clicked() { ui.close_menu(); self.new_budget_dialog(); }
-                    if ui.button("Shared budget…").clicked() { ui.close_menu(); self.sharing.open = true; }
-                    if ui.add_enabled(self.db.is_some(), menu_btn(if self.sharing.document.is_some() { "Export copy…" } else { "Save as…" }, "")).clicked() { ui.close_menu(); self.save_as(); }
+                    if menu_item(ui, "Open budget…", "Ctrl+O").clicked() { ui.close(); self.open_dialog(); }
+                    if ui.button("New budget…").clicked() { ui.close(); self.new_budget_dialog(); }
+                    if ui.button("Shared budget…").clicked() { ui.close(); self.sharing.open = true; }
+                    if ui.add_enabled(self.db.is_some(), menu_btn(if self.sharing.document.is_some() { "Export copy…" } else { "Save as…" }, "")).clicked() { ui.close(); self.save_as(); }
+                    if !is_shared && ui.add_enabled(self.db.is_some() && self.opening.is_none(), Button::new("Save encrypted as…"))
+                        .on_hover_text("Protect a new copy with a password and switch to it").clicked() {
+                        ui.close();
+                        self.dialogs.encrypt = Some(file_password::SaveEncrypted::default());
+                    }
                     let restorable = self.file.clone().filter(|_| self.sharing.document.is_none());
                     if ui.add_enabled(restorable.is_some(), egui::Button::new("Restore previous version…")).clicked() {
-                        ui.close_menu();
+                        ui.close();
                         if let Some(path) = &restorable { self.open_restore(path); }
                     }
-                    if ui.add_enabled(self.db.is_some(), egui::Button::new("Close budget")).clicked() { ui.close_menu(); self.request_close_budget(); }
+                    if ui.add_enabled(self.db.is_some(), egui::Button::new("Close budget")).clicked() { ui.close(); self.request_close_budget(); }
                     ui.separator();
                     // With no recent budgets there is no list to set apart: one separator, not two stacked.
                     if !self.cfg.recent_file.is_empty() {
                         for recent in self.cfg.recent_file.clone() {
-                            if ui.button(file_name(Path::new(&recent))).on_hover_text(&recent).clicked() { ui.close_menu(); self.open(Path::new(&recent)); }
+                            if ui.button(file_name(Path::new(&recent))).on_hover_text(&recent).clicked() { ui.close(); self.open(Path::new(&recent)); }
                         }
                         ui.separator();
                     }
                     if ui.button("Close app").clicked() { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); }
                 });
-                ui.menu_button("Edit", |ui| {
+                theme::menu(ui, "Edit", |ui| {
                     ui.set_min_width(210.0);
                     for (back, shortcut) in [(true, "Ctrl+Z"), (false, "Ctrl+Y")] {
                         let (text, blocked) = self.history_item(back);
                         if ui.add_enabled(blocked.is_none(), menu_btn(&text, shortcut)).on_disabled_hover_text(blocked.unwrap_or_default()).clicked() {
-                            ui.close_menu();
+                            ui.close();
                             self.step_history(back);
                         }
                     }
                 });
-                ui.menu_button("View", |ui| {
+                theme::menu(ui, "View", |ui| {
                     let mut dark = self.dark;
-                    if ui.checkbox(&mut dark, "Dark appearance").clicked() { ui.close_menu(); self.set_dark(ui.ctx(), dark); }
+                    if ui.checkbox(&mut dark, "Dark appearance").clicked() { ui.close(); self.set_dark(ui.ctx(), dark); }
                     ui.checkbox(&mut self.show_summary, "Monthly breakdown on wide screens");
                     if ui.checkbox(&mut self.cfg.show_decimals_in_cv, "Show cents in calendar").clicked() { self.view = None; self.save_config(); }
                     ui.separator();
-                    if ui.button("Calendar legend…").clicked() { self.dialogs.legend = true; ui.close_menu(); }
-                    if ui.button("About and version history…").clicked() { self.dialogs.about = true; ui.close_menu(); }
+                    if ui.button("Calendar legend…").clicked() { self.dialogs.legend = true; ui.close(); }
+                    if ui.button("About and version history…").clicked() { self.dialogs.about = true; ui.close(); }
                     ui.separator();
-                    if menu_item(ui, "Keyboard shortcuts", "F1").clicked() { self.dialogs.shortcuts = true; ui.close_menu(); }
+                    if menu_item(ui, "Keyboard shortcuts", "F1").clicked() { self.dialogs.shortcuts = true; ui.close(); }
                 });
                 if let Some(result) = reports::menu(ui, &t, self.db.as_mut(), &self.cur, &self.cfg, self.generation) {
                     match result { Ok(done) => self.notify(done), Err(e) => self.fail(e) }
@@ -1265,15 +1338,23 @@ impl App {
             let previous = icon_button(ui, ph::CARET_LEFT, "Previous month").on_hover_text("Previous month (PgUp)\nHold a dragged payment here to move to this month");
             if previous.clicked() { self.go(-1); }
             self.drag_month_navigation(ui.ctx(), &previous, -1);
-            ui.menu_button(RichText::new(format!("{} {}  {}", MONTHS_LONG[self.cur.month() as usize], self.cur.year(), ph::CARET_DOWN))
-                .size(if compact { 17.0 } else { 20.0 }).family(egui::FontFamily::Name("semi".into())), |ui| {
+            let months = ui.button(RichText::new(format!("{} {}  {}", MONTHS_LONG[self.cur.month() as usize], self.cur.year(), ph::CARET_DOWN))
+                .size(if compact { 17.0 } else { 20.0 }).family(egui::FontFamily::Name("semi".into())));
+            egui::Popup::menu(&months).sense(Sense::hover())
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 let mut year = self.cur.year();
-                ui.horizontal(|ui| { ui.label("Year"); let r = ui.add(egui::DragValue::new(&mut year).range(budget_core::date::YEAR_MIN..=budget_core::date::YEAR_MAX).update_while_editing(false)); note_text_focus(ui.ctx(), &r); });
+                ui.horizontal(|ui| {
+                    let label = ui.label("Year");
+                    let r = ui.add(egui::DragValue::new(&mut year)
+                        .range(budget_core::date::YEAR_MIN..=budget_core::date::YEAR_MAX)
+                        .update_while_editing(false)).labelled_by(label.id);
+                    note_text_focus(ui.ctx(), &r);
+                });
                 if year != self.cur.year() { self.go((year - self.cur.year()) * 12); }
                 egui::Grid::new("month_picker").num_columns(3).show(ui, |ui| {
                     for (month, label) in MONTHS.iter().enumerate() {
                         if ui.selectable_label(month as i32 == self.cur.month(), *label).clicked() {
-                            self.go(month as i32 - self.cur.month()); ui.close_menu();
+                            self.go(month as i32 - self.cur.month()); ui.close();
                         }
                         if month % 3 == 2 { ui.end_row(); }
                     }
@@ -1306,12 +1387,22 @@ impl App {
             .corner_radius(theme::RADIUS).inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = SP2;
-                    ui.label(RichText::new(format!("Showing {shown} of {total} · {}", self.filter_text.trim())).text_style(ts(CAPTION)).color(t.text));
+                    let query = self.filter_text.trim();
+                    let caption = if shown == 0 { format!("No matches this month · {query}") }
+                        else { format!("Showing {shown} of {total} · {query}") };
+                    let reserve = if shown == 0 { 48.0 } else { 240.0 };
+                    ui.scope(|ui| {
+                        ui.set_max_width((ui.available_width() - reserve).max(80.0));
+                        let label = egui::Label::new(RichText::new(caption).text_style(ts(CAPTION)).color(t.text)).truncate();
+                        ui.add(label).on_hover_text(query.chars().take(512).collect::<String>());
+                    });
                     if shown > 0 {
                         ui.label(RichText::new(format!("Total {}", money(sum, true))).text_style(ts(CAPTION)).strong().color(theme::legible(sign_colour(t, sum, true), chip)))
                             .on_hover_text("What the matching transactions add up to this month");
                     }
-                    if ui.add(Button::new(RichText::new("×").color(theme::legible(t.accent, chip))).frame(false)).on_hover_text("Clear the search").clicked() { clear = true; }
+                    let close = ui.add(Button::new(RichText::new("×").color(theme::legible(t.accent, chip))).frame(false));
+                    accessible_name(ui.ctx(), &close, "Clear the search");
+                    if close.on_hover_text("Clear the search").clicked() { clear = true; }
                 });
             });
         if clear { self.filter_text.clear(); self.set_filter(); }
@@ -1325,13 +1416,18 @@ impl App {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = SP2;
                 ui.label(RichText::new(ph::MAGNIFYING_GLASS).text_style(ts(ICON)).color(t.text_muted));
-                let r = ui.add(TextEdit::singleline(&mut self.filter_text).id_source("transaction_search").frame(false)
+                let r = ui.add(TextEdit::singleline(&mut self.filter_text).id_source(("transaction_search", self.generation)).frame(false)
                     .hint_text("Search transactions").desired_width(width - 62.0));
                 accessible_name(ui.ctx(), &r, "Search transactions");
                 note_text_focus(ui.ctx(), &r);
                 if self.focus_filter { r.request_focus(); self.focus_filter = false; }
-                if r.changed() { self.set_filter(); }
-                r.on_hover_text("Search descriptions, categories or amounts. Advanced filters such as cat:Auto and <-100 also work.");
+                if active && (r.has_focus() || r.lost_focus()) && !self.has_modal()
+                    && !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    self.filter_text.clear();
+                    r.request_focus();
+                    self.set_filter();
+                } else if r.changed() { self.set_filter(); }
+                r.on_hover_text("Search descriptions, categories or amounts. Try cat:Auto or <-100. Esc clears the search.");
                 if active {
                     let clear = ui.add(Button::new(RichText::new(ph::X).text_style(ts(ICON)).color(t.text_muted)).frame(false));
                     accessible_name(ui.ctx(), &clear, "Clear search");
@@ -1373,7 +1469,7 @@ impl App {
                     let mut amount_job = egui::text::LayoutJob::simple_singleline(money(*value, true), egui::FontId::new(value_size, egui::FontFamily::Name("semi".into())), *color);
                     amount_job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() * 0.58);
                     let amount = p.layout_job(amount_job);
-                    let amount_w = amount.size().x;
+                    let amount_w = amount.size().x.max(amount.mesh_bounds.width()) + 2.0;
                     let amount_rect = egui::Rect::from_min_max(egui::pos2(rect.max.x - amount_w, rect.min.y), rect.max);
                     let mut name_right = (amount_rect.min.x - 8.0).max(rect.min.x);
                     let label_w = p.layout_no_wrap((*label).to_string(), ts(CAPTION).resolve(ui.style()), t.text_muted).size().x;
@@ -1392,7 +1488,9 @@ impl App {
                     name.wrap = egui::text::TextWrapping::truncate_at_width(name_rect.width());
                     let name = p.layout_job(name);
                     p.with_clip_rect(name_rect).galley(egui::pos2(name_rect.min.x, rect.center().y - name.size().y / 2.0), name, t.text_muted);
-                    p.with_clip_rect(amount_rect).galley(egui::pos2(rect.max.x - amount.size().x, rect.center().y - amount.size().y / 2.0), amount, *color);
+                    // Align visible ink, including glyphs whose bearings extend past the logical advance.
+                    let pos = egui::pos2(rect.max.x - amount.mesh_bounds.max.x - 1.0, rect.center().y - amount.mesh_bounds.center().y);
+                    p.with_clip_rect(amount_rect).galley(pos, amount, *color);
                 });
                 if index == 1 || index == 2 {
                     let r = response.response.rect;
@@ -1410,7 +1508,7 @@ impl App {
                     let mut date = self.cur;
                     if index == 0 { date.add(Field::Day, -1); } else { date.set(Field::Day, date.max_day()); }
                     tile.context_menu(|ui| {
-                        if ui.button("Edit balance").clicked() { action = Some(calendar::Action::EditBalance(date.get())); ui.close_menu(); }
+                        if ui.button("Edit balance").clicked() { action = Some(calendar::Action::EditBalance(date.get())); ui.close(); }
                     });
                 }
                 // With cents hidden the calendar shows whole dollars; say so where the tile's cents are explained.
@@ -1583,8 +1681,8 @@ impl App {
                     if resp.clicked() { to_open = Some(r.clone()); }
                     // A budget that moved or was deleted can be dropped from the list, or looked for again.
                     resp.context_menu(|ui| {
-                        if ui.button("Remove from recent list").clicked() { to_remove = Some(r.clone()); ui.close_menu(); }
-                        if ui.button("Check again").clicked() { self.files.forget(path); ui.close_menu(); }
+                        if ui.button("Remove from recent list").clicked() { to_remove = Some(r.clone()); ui.close(); }
+                        if ui.button("Check again").clicked() { self.files.forget(path); ui.close(); }
                     });
                 }
             }
@@ -1742,6 +1840,8 @@ impl App {
             ui.label(RichText::new(line).color(t.text_muted));
             ui.add_space(SP2);
             let r = ui.add_enabled(!busy, TextEdit::singleline(pw).password(true).desired_width(f32::INFINITY).hint_text("Password"));
+            accessible_name(ctx, &r, "Budget password");
+            file_password::forget_history(ctx, &r);
             let enter = (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
             // Enter gives up focus; take it back whenever nothing else holds it.
             if !busy && ctx.memory(|m| m.focused()).is_none() { r.request_focus(); }
@@ -1757,7 +1857,7 @@ impl App {
         match done {
             Some(Some(p)) => {
                 if p.is_empty() { err.clear(); err.push_str("Empty password!"); return; }
-                pw.clear();
+                pw.zeroize();
                 err.clear();
                 // Keep the captured bytes for retries. The worker authenticates and builds once;
                 // there is no preliminary KDF/decrypt on the window thread and no second read.
@@ -2057,7 +2157,10 @@ impl App {
         let Some(db) = &mut self.db else { return };
         let cal = Cal::from_int(date);
         if db.get_day(&cal).is_none() {
-            db.rebuild_db(&cal, self.cfg.future_n_months, self.cfg.unlimited_history);
+            if let Err(e) = db.try_rebuild_db(&cal, self.cfg.future_n_months, self.cfg.unlimited_history) {
+                self.fail(e);
+                return;
+            }
             self.view = None;
         }
         if let Some(day) = db.get_day(&cal) {
@@ -2164,11 +2267,11 @@ impl App {
         let mut open = true;
         let mut action = None;
         let response = egui::Modal::new(egui::Id::new("day_transactions")).frame(t.card().inner_margin(24)).show(ctx, |ui| {
-            ui.set_width(560.0_f32.min(ctx.screen_rect().width() - 80.0));
+            ui.set_width(560.0_f32.min(ctx.content_rect().width() - 80.0));
             ui.heading(names::long_date(date));
             ui.label(RichText::new(summary).color(t.text_muted));
             ui.add_space(SP3);
-            egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 250.0).max(140.0)).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 250.0).max(140.0)).show(ui, |ui| {
                 let mut row = |ui: &mut egui::Ui, tr: &budget_core::Transaction| {
                     let p = &db.payments[tr.pmt];
                     ui.push_id(p.id, |ui| {
@@ -2182,14 +2285,13 @@ impl App {
                         });
                         ui.horizontal(|ui| {
                             if ui.button("Edit this date").clicked() { action = Some(calendar::Action::EditTransaction { id:p.id, date, amount:tr.amount }); }
-                            ui.menu_button("More", |ui| {
-                                // Runs only while the menu is shown (egui 0.31 returns the menu's
-                                // inner response only on the frame it closes).
+                            theme::menu(ui, "More", |ui| {
+                                // Suppress the day dialog's shortcuts while this menu is open.
                                 menu_open = true;
                                 let (label, flag) = calendar::paid_toggle(p.get_flag(date));
-                                if ui.button(label).clicked() { action = Some(calendar::Action::SetFlag { id:p.id, date, amount:tr.amount, flag }); ui.close_menu(); }
-                                if ui.button("Edit whole payment").clicked() { action = Some(calendar::Action::EditPaymentFrom { id:p.id, date }); ui.close_menu(); }
-                                if ui.button(RichText::new("Delete transaction").color(t.negative)).clicked() { action = Some(calendar::Action::DeleteTransaction { id:p.id, date }); ui.close_menu(); }
+                                if ui.button(label).clicked() { action = Some(calendar::Action::SetFlag { id:p.id, date, amount:tr.amount, flag }); ui.close(); }
+                                if ui.button("Edit whole payment").clicked() { action = Some(calendar::Action::EditPaymentFrom { id:p.id, date }); ui.close(); }
+                                if ui.button(RichText::new("Delete transaction").color(t.negative)).clicked() { action = Some(calendar::Action::DeleteTransaction { id:p.id, date }); ui.close(); }
                             });
                         });
                         ui.add_space(SP2); ui.separator(); ui.add_space(SP2);
@@ -2395,7 +2497,7 @@ impl App {
         let dragging = egui::DragAndDrop::payload::<calendar::DraggedTransaction>(ctx).is_some();
         let help = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1))
             || (!text_input_has_focus(ctx) && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(s) if s == "?"))));
-        if help && !dragging && !self.dialogs.any_but_shortcuts() { self.dialogs.shortcuts = !self.dialogs.shortcuts; }
+        if help && !dragging && !self.sharing.open && !self.restoring_copy() && !self.dialogs.any_but_shortcuts() { self.dialogs.shortcuts = !self.dialogs.shortcuts; }
         if self.has_modal() {
             // Dialogs keep their place (and any draft); say why the dropped budget did not open.
             if dropped.is_some() { self.warn("Close the open dialog first, then drop the budget again."); }
@@ -2446,7 +2548,7 @@ impl App {
         let t = self.t.clone();
         let mut close = false;
         let response = egui::Modal::new(egui::Id::new("shortcuts")).frame(t.card().inner_margin(SP4)).show(ctx, |ui| {
-            ui.set_width((ctx.screen_rect().width() - 64.0).clamp(280.0, 460.0));
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 460.0));
             ui.label(RichText::new("Keyboard shortcuts").text_style(ts(TITLE)));
             ui.add_space(SP2);
             const ROWS: [(&str, &str); 16] = [
@@ -2484,7 +2586,7 @@ impl App {
         let t = self.t.clone();
         let mut close = false;
         let response = egui::Modal::new(egui::Id::new("legend")).frame(t.card().inner_margin(SP4)).show(ctx, |ui| {
-            ui.set_width((ctx.screen_rect().width() - 64.0).clamp(280.0, 420.0));
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 420.0));
             ui.label(RichText::new("Calendar legend").text_style(ts(TITLE)));
             ui.add_space(SP2);
             egui::Grid::new("legend_grid").num_columns(2).spacing([SP3, 10.0]).show(ui, |ui| {
@@ -2508,7 +2610,7 @@ impl App {
         let t = &self.t;
         let mut close = false;
         let response = egui::Modal::new(egui::Id::new("version_history")).frame(t.card()).show(ctx, |ui| {
-            ui.set_width((ctx.screen_rect().width() - 64.0).clamp(280.0, 650.0));
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 650.0));
             ui.spacing_mut().item_spacing.y = SP2;
             ui.heading("Budget Calendar");
             ui.horizontal(|ui| {
@@ -2520,7 +2622,7 @@ impl App {
             ui.label(RichText::new("Version history").text_style(ts(SECTION)).color(t.text));
             egui::ScrollArea::vertical().id_salt("version_history_scroll")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .max_height((ctx.screen_rect().height() - 350.0).clamp(120.0, 440.0)).show(ui, |ui| {
+                .max_height((ctx.content_rect().height() - 350.0).clamp(120.0, 440.0)).show(ui, |ui| {
                     for line in version::history().lines().map(str::trim).filter(|line| !line.is_empty()) {
                         if let Some(heading) = line.strip_prefix("## ") {
                             ui.add_space(SP2);
@@ -2648,9 +2750,9 @@ impl App {
                         let saved = self.sharing.status(self.dirty).unwrap_or_else(|| if self.dirty { "Changes waiting to be saved".into() } else { "All changes saved".into() });
                         ui.label(RichText::new(saved).text_style(ts(CAPTION)).color(if self.dirty { theme::legible(t.important, t.surface) } else { t.text_muted }));
                         // The calendar's gestures have no other cue; the wide window names all three.
-                        let crowded = ctx.screen_rect().width() < 1000.0 && (self.dirty || self.filter.is_some());
+                        let crowded = ctx.content_rect().width() < 1000.0 && (self.dirty || self.filter.is_some() || self.sharing.document.is_some());
                         if !self.show_payments && !crowded {
-                            let hint = if ctx.screen_rect().width() >= 1200.0 { "Double-click a day to add · Drag a payment to move · Right-click for more" }
+                            let hint = if ctx.content_rect().width() >= 1200.0 { "Double-click a day to add · Drag a payment to move · Right-click for more" }
                                 else { "Double-click a day to add · Right-click for more" };
                             ui.label(RichText::new("·").color(t.text_faint));
                             ui.label(RichText::new(hint).text_style(ts(CAPTION)).color(t.text_muted));
@@ -2672,7 +2774,7 @@ impl App {
                     });
                 });
             });
-        if has_db && !self.show_payments && self.show_summary && ctx.screen_rect().width() >= SUMMARY_MIN_WINDOW {
+        if has_db && !self.show_payments && self.show_summary && ctx.content_rect().width() >= SUMMARY_MIN_WINDOW {
             egui::SidePanel::right("summary").resizable(false).exact_width(SUMMARY_W).show_separator_line(false)
                 .frame(Frame::new().fill(t.bg).inner_margin(Margin { left: 0, right: 8, top: 8, bottom: 8 }))
                 .show(ctx, |ui| self.summary(ui));
@@ -2703,6 +2805,8 @@ impl App {
             self.legend(ctx);
         } else if self.dialogs.shortcuts && !self.dialogs.any_but_shortcuts() {
             self.shortcuts(ctx);
+        } else if self.dialogs.encrypt.is_some() {
+            self.encrypted_file_prompt(ctx);
         } else if self.dialogs.password.is_some() {
             // The password prompt is topmost: Escape and clicks reach it, not a dialog behind it.
             self.password_prompt(ctx);
@@ -2727,7 +2831,7 @@ impl App {
         }
         // drag-over hint; a dialog does not accept drops (`keys` explains a drop made anyway)
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) && !self.has_modal() && !reports::is_open(ctx) {
-            let r = ctx.screen_rect();
+            let r = ctx.content_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
             p.rect(r.shrink(SP3), theme::RADIUS, alpha(t.accent, 10), Stroke::new(2.0_f32, t.accent), StrokeKind::Inside);
             p.text(r.center(), Align2::CENTER_CENTER, "Drop to open", ts(TITLE).resolve(&ctx.style()), t.accent);
@@ -2863,7 +2967,7 @@ mod dialog_tests {
     #[test]
     fn each_dialog_counts_as_a_draft_the_shortcuts_sheet_or_another_modal() {
         type Open = fn(&mut Dialogs);
-        let open: [(&str, Open); 13] = [
+        let open: [(&str, Open); 14] = [
             ("payment editor", |d| d.payment_editor = Some(PaymentEditor::new(20261027))),
             ("transaction editor", |d| d.transaction_editor = Some(TransactionEditor::new(&budget_core::Payment::new(20261027), 20261027, -1.0))),
             ("balance editor", |d| d.balance_editor = Some(BalanceEditor::new(20261027, 0.0, false))),
@@ -2871,6 +2975,7 @@ mod dialog_tests {
             ("delete", |d| d.confirm_delete = Some(DeleteTarget { id: 1, date: None })),
             ("pending", |d| d.pending = Some(PendingAction::Close)),
             ("password", |d| d.password = Some(PasswordPrompt { path: PathBuf::from("x.bgt"), bytes: Vec::new(), typed: String::new(), error: String::new(), attempt: None, restore_to: None, has_backup: false })),
+            ("encrypt", |d| d.encrypt = Some(file_password::SaveEncrypted::default())),
             ("incomplete", |d| d.incomplete = Some(IncompleteBudget { path: PathBuf::from("x.bgt"), password: None, db: Box::new(BudgetDb::new(&Cal::from_int(20261001), 12, false)), bytes: Vec::new(), quiet: false, has_backup: false })),
             ("restore", |d| d.restore = Some(RestoreDialog { budget: PathBuf::from("x.bgt"), listing: None, backups: Vec::new() })),
             ("recovery", |d| d.recovery = Some(recovery::Offer { budget: PathBuf::from("x.bgt"), file: PathBuf::from("x.recovery"), bytes: Vec::new(), written: String::new(), file_changed: false })),
@@ -3279,7 +3384,7 @@ mod lifecycle_tests {
         let (amount, clip) = texts.iter().find(|(text, _)| text.galley.job.text == "−123,456,789.12").unwrap();
         assert!(amount.galley.elided, "an oversized value must show an ellipsis rather than silently lose leading digits");
         let ink = amount.galley.mesh_bounds.translate(amount.pos.to_vec2());
-        assert!(clip.expand(0.01).contains_rect(ink));
+        assert!(clip.expand(0.01).contains_rect(ink), "summary ink {ink:?} in {clip:?}");
         let pointer = clip.center();
         for time in [1.0, 1.1, 1.2] {
             let output = ctx.run(egui::RawInput {
@@ -3630,6 +3735,70 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn a_different_budget_starts_without_another_households_searches() {
+        let (mut app, dir) = fixture();
+        app.filter_text = "Fixture payment".into();
+        app.set_filter();
+        app.payment_list.search = "Previous account".into();
+        app.payment_list.selected = Some(1);
+        app.adopt(BudgetDb::new(&app.cur, 12, false), &dir.join("new.bgt"), None, None);
+        assert!(app.filter_text.is_empty() && app.filter.is_none());
+        assert!(app.payment_list.search.is_empty() && app.payment_list.selected.is_none());
+        app.filter_text = "search after switching".into();
+        app.payment_list.search = "new search".into();
+        app.close_budget();
+        assert!(app.filter_text.is_empty() && app.payment_list.search.is_empty());
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn long_searches_leave_the_calendar_and_clear_action_in_view_and_escape_clears() {
+        let (mut app, dir) = fixture();
+        let ctx = gui(&app);
+        app.filter_text = "very long search ".repeat(100);
+        app.set_filter();
+        app.focus_filter = true;
+        let mut output = ctx.run(window(900.0, 600.0), |ctx| app.render(ctx));
+        for _ in 0..3 { output = ctx.run(window(900.0, 600.0), |ctx| app.render(ctx)); }
+        let texts = rendered_text(&output);
+        for label in ["No matches this month", "×", "31", "current.bgt", "Unsaved"] {
+            let (text, clip) = texts.iter().find(|(t, _)| t.galley.job.text.starts_with(label))
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let rect = ink(text);
+            assert!(rect.max.x <= 900.0 && rect.max.y <= 575.0 && clip.expand(1.0).contains_rect(rect), "{label}: {rect:?} clip {clip:?}");
+        }
+        frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)], false);
+        assert!(app.filter_text.is_empty() && app.filter.is_none());
+        app.show_payments = true;
+        app.payment_list.focus_search = true;
+        app.payment_list.search = "Other entry".into();
+        for _ in 0..2 { frame(&mut app, &ctx, vec![], false); }
+        frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)], false);
+        assert!(app.payment_list.search.is_empty());
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_cleared_password_field_has_no_undo_history_after_cancel() {
+        let (mut app, dir) = fixture();
+        let ctx = gui(&app);
+        for attempt in 0..2 {
+            app.dialogs.password = Some(PasswordPrompt { path: dir.join("locked.bgt"), bytes: Vec::new(),
+                typed: String::new(), error: String::new(), attempt: None, restore_to: None, has_backup: false });
+            for _ in 0..4 { frame(&mut app, &ctx, vec![], false); }
+            let event = if attempt == 0 { egui::Event::Text("fixture passphrase".into()) } else { key(Key::Z, Modifiers::COMMAND) };
+            frame(&mut app, &ctx, vec![event], false);
+            assert_eq!(app.dialogs.password.as_ref().unwrap().typed.is_empty(), attempt == 1);
+            frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)], false);
+            assert!(app.dialogs.password.is_none());
+        }
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn screenshot_mode_leaves_the_user_configuration_alone() {
         let (mut app, dir) = fixture();
         let path = dir.join("shot.bgt");
@@ -3651,6 +3820,31 @@ mod lifecycle_tests {
         app.apply_transaction_edit(id, 20261027, -20.0, "", budget_core::FLAG_NONE, TransactionScope::Occurrence);
         assert!(app.dialogs.transaction_editor.is_none());
         assert_eq!(app.dialogs.day, Some(20261027));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn help_does_not_open_over_the_sharing_panel() {
+        let (mut app, dir) = fixture();
+        let ctx = gui(&app);
+        app.sharing.open = true;
+        frame(&mut app, &ctx, vec![key(Key::F1, Modifiers::NONE)], false);
+        assert!(!app.dialogs.shortcuts);
+        assert!(app.sharing.open);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn adding_an_extension_does_not_authorize_overwriting_another_file() {
+        let (mut app, dir) = fixture();
+        let destination = dir.join("plan.txt.bgt");
+        std::fs::write(&destination, b"existing fixture").unwrap();
+        let (path, expected) = app.save_as_target(dir.join("plan.txt")).unwrap();
+        assert_eq!(path, destination);
+        assert_eq!(expected, None);
+        assert!(!app.save_to(&path, expected.as_deref()));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing fixture");
+        assert_eq!(app.save_as_target(destination).unwrap().1.unwrap(), b"existing fixture");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4207,7 +4401,7 @@ mod lifecycle_tests {
     /// The same file with its end-of-data line cut off.
     fn cut_short(path: &Path) -> Vec<u8> {
         let text = std::fs::read_to_string(path).unwrap();
-        let cut = text[..text.rfind("## END").unwrap()].as_bytes().to_vec();
+        let cut = text.as_bytes()[..text.rfind("## END").unwrap()].to_vec();
         std::fs::write(path, &cut).unwrap();
         cut
     }
