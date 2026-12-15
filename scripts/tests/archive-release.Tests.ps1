@@ -304,6 +304,29 @@ Test-Case 'refuses a missing build input manifest' {
     Assert-NoPublishedVersion $root
 }
 
+Test-Case 'discovers the nested Cargo build directory with no legacy manifest' {
+    $root = New-Fixture 'nested cargo output'
+    $old = Join-Path $root 'target/release/build/budget-gui-fixture/out/build-inputs-fixture-build-a.json'
+    $nested = Join-Path $root 'target/release/build/budget-gui/0123456789abcdef/out/build-inputs-fixture-build-a.json'
+    Write-Text $nested ([IO.File]::ReadAllText($old))
+    Remove-Item -LiteralPath $old
+    Invoke-Archive $root
+    $published = Join-Path $root 'local-releases/v0.3.0/build-inputs.json'
+    Assert-True ([IO.File]::ReadAllText($published) -ceq [IO.File]::ReadAllText($nested)) 'Wrong build manifest was archived.'
+}
+
+Test-Case 'checks both Cargo layouts for conflicting manifests before publication' {
+    $root = New-Fixture 'two cargo layouts'
+    $old = Join-Path $root 'target/release/build/budget-gui-fixture/out/build-inputs-fixture-build-a.json'
+    $nested = Join-Path $root 'target/release/build/budget-gui/abcdef0123456789/out/build-inputs-fixture-build-a.json'
+    Write-Text $nested 'different manifest for this build'
+    Assert-ArchiveFails $root 'Multiple different build input manifests'
+    Assert-NoPublishedVersion $root
+    Write-Text $nested ([IO.File]::ReadAllText($old))
+    Invoke-Archive $root
+    Assert-True ((Read-ReleaseManifest $root).build_id -ceq 'fixture-build-a') 'Identical manifests must be accepted.'
+}
+
 Test-Case 'refuses source changed since the executable was built' {
     $root = New-Fixture 'stale source'
     Write-Text (Join-Path $root 'budget-gui/src/main.rs') 'fn newer_source() {}'

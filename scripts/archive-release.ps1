@@ -12,7 +12,8 @@ Built executable to archive. Default: target/release/budget-gui.exe under the re
 .PARAMETER OutputDirectory
 Folder that receives vVERSION. Default: local-releases under the repository root.
 .PARAMETER BuildManifestPath
-Build input manifest that matches the executable. Default: the single matching manifest under target/release/build.
+Build input manifest that matches the executable. The default checks both budget-gui-HASH/out
+and budget-gui/HASH/out under target/release/build. All matches must be identical.
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/archive-release.ps1
 #>
@@ -253,8 +254,20 @@ function Get-BuildInputs($Metadata, $AllowedSources) {
         Assert-NoReparsePoint $buildDirectory
         $candidates = @()
         if (Test-Path -LiteralPath $buildDirectory -PathType Container) {
-            foreach ($directory in Get-ChildItem -LiteralPath $buildDirectory -Directory -Filter 'budget-gui-*') {
-                $candidate = Join-Path $directory.FullName ('out/build-inputs-' + $Metadata.build_id + '.json')
+            # Cargo may group output directories by package. Check both layouts, even
+            # if a previous toolchain left a manifest with the same ID in the first.
+            $directories = @(Get-ChildItem -LiteralPath $buildDirectory -Directory -Filter 'budget-gui-*')
+            $packageDirectory = Join-Path $buildDirectory 'budget-gui'
+            Assert-NoReparsePoint $packageDirectory
+            if (Test-Path -LiteralPath $packageDirectory -PathType Container) {
+                $directories += @(Get-ChildItem -LiteralPath $packageDirectory -Directory |
+                    Where-Object { $_.Name -cmatch '^[a-f0-9]{16}$' })
+            }
+            foreach ($directory in $directories) {
+                Assert-NoReparsePoint $directory.FullName
+                $outDirectory = Join-Path $directory.FullName 'out'
+                Assert-NoReparsePoint $outDirectory
+                $candidate = Join-Path $outDirectory ('build-inputs-' + $Metadata.build_id + '.json')
                 if (Test-Path -LiteralPath $candidate -PathType Leaf) {
                     $candidates += Require-File $candidate 'build input manifest'
                 }

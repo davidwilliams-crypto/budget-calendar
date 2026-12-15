@@ -11,6 +11,7 @@
 - **Protected offline work.** Phones encrypt pending changes, conflict copies and undo history in device storage. Sync checks the signed-in account and verifies the exact edit before removing it from the queue. The Windows app recovers an interrupted household cache update.
 - **Household access.** Creating a household saves its wrapped passcode with the budget. Passcode changes require proof of access. The phone verifies access before showing the recovery key, and Windows asks for confirmation before copying it. Standalone exports from shared budgets default to password protection.
 - Incomplete files, oversized schedules and invalid service replies produce clearer errors. The release updates desktop dependencies and requires Node.js 24.24.0 or later in the 24.x series for hosting. Development mode is restricted to local testing.
+- Local release archives now find build manifests in both Cargo directory layouts and refuse conflicting copies.
 
 ## [0.12.0] - 2026-11-27
 
