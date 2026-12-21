@@ -479,9 +479,23 @@ pub fn latin1_encode(s: &str) -> Vec<u8> {
     s.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect()
 }
 
+/// The text of a budget file. The format is ISO-8859-1 and the app writes plain ASCII with entities,
+/// but Notepad saves an edited file as UTF-8, with or without a byte-order mark. Read as ISO-8859-1,
+/// each accented letter would turn into two wrong ones and be saved that way. Accented ISO-8859-1 text, and the
+/// legacy 0xFE and 0xFF bytes, are practically never valid UTF-8, so valid UTF-8 is taken as such.
+/// An encrypted file without a mark keeps its bytes.
+pub fn decode_text(bytes: &[u8]) -> String {
+    if !bytes.is_ascii() {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            if text.starts_with('\u{feff}') || !is_encrypted_text(text) { return text.to_string(); }
+        }
+    }
+    latin1_decode(bytes)
+}
+
 pub fn load_file(path: &Path, today: i32, password: Option<&str>) -> Result<Loaded, Box<Loaded>> {
     match read_file_bytes(path) {
-        Ok(b) => load_str(&latin1_decode(&b), today, password),
+        Ok(b) => load_str(&decode_text(&b), today, password),
         Err(e) => Err(Box::new(Loaded { log: format!("unable to open '{}' file.\nException: {e}\nfailed", path.display()), ..Default::default() })),
     }
 }
@@ -696,6 +710,11 @@ pub fn save_if_unchanged(path: &Path, content: &str, expected: Option<&[u8]>) ->
 }
 
 fn save_staged(path: &Path, content: &str, original: Option<&[u8]>) -> Result<(), String> {
+    save_staged_with(path, content, original, |from, to| std::fs::rename(from, to))
+}
+
+/// `replace` puts the finished file in place of the budget; tests stand in other kinds of drive.
+fn save_staged_with(path: &Path, content: &str, original: Option<&[u8]>, replace: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
     use std::fs;
     use std::io::{ErrorKind, Write};
 
@@ -746,7 +765,10 @@ fn save_staged(path: &Path, content: &str, original: Option<&[u8]>) -> Result<()
             // file and compare the actual bytes again immediately before replacing it.
             use std::io::Read;
             let mut current = fs::File::open(path).map_err(|_| CHANGED_ON_DISK)?;
-            current.try_lock().map_err(|_| "This file is in use. Try again, or use Save as to keep a separate copy.")?;
+            // Some network and virtual drives have no locks at all: only a lock someone holds is a refusal.
+            if let Err(fs::TryLockError::WouldBlock) = current.try_lock() {
+                return Err("This file is in use. Try again, or use Save as to keep a separate copy.".into());
+            }
             if current.metadata().map_err(|_| CHANGED_ON_DISK)?.len() != old.len() as u64 {
                 return Err(CHANGED_ON_DISK.into());
             }
@@ -757,7 +779,10 @@ fn save_staged(path: &Path, content: &str, original: Option<&[u8]>) -> Result<()
                 if part != chunk { return Err(CHANGED_ON_DISK.into()); }
             }
             if current.read(&mut buffer[..1]).map_err(|_| CHANGED_ON_DISK)? != 0 { return Err(CHANGED_ON_DISK.into()); }
-            fs::rename(&temp_path, path).map_err(|error| format!("File Save: cannot replace original: {}", friendly_io_error(&error)))
+            // NTFS replaces a file that is still open here. FAT, exFAT and many network drives do not,
+            // so there the file is let go first. A refused attempt changes nothing.
+            replace(&temp_path, path).or_else(|_| { drop(current); replace(&temp_path, path) })
+                .map_err(|error| format!("File Save: cannot replace original: {}", friendly_io_error(&error)))
         } else {
             publish_new(&temp_path, path).map_err(|error| {
                 if error.kind() == ErrorKind::AlreadyExists { CHANGED_ON_DISK.into() }
@@ -795,6 +820,8 @@ pub struct Backup {
 /// The backups beside `path`, newest first. Only regular files are listed, whoever made them, and
 /// listing changes nothing.
 pub fn list_backups(path: &Path) -> Vec<Backup> {
+    // A save through a symbolic link puts its backups beside the real file.
+    let path = &*save_target(path);
     let mut found: Vec<(u64, Backup)> = existing_backups(path).into_iter().filter_map(|(index, path)| {
         let meta = std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
         Some((index, Backup { path, modified: meta.modified().ok(), size: meta.len() }))
@@ -991,6 +1018,31 @@ fn record_backup(path: &Path, backup: &str, original: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    /// FAT, exFAT and many network drives refuse to replace a file that is open, even by the app itself.
+    #[cfg(windows)]
+    #[test]
+    fn a_budget_saves_on_a_drive_that_cannot_replace_an_open_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("budget_simple_drive_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("budget.bgt");
+        std::fs::write(&path, "old").unwrap();
+        let simple = |from: &std::path::Path, to: &std::path::Path| {
+            drop(std::fs::OpenOptions::new().read(true).share_mode(0).open(to)?);
+            std::fs::rename(from, to)
+        };
+        super::save_staged_with(&path, "new", Some(b"old"), simple).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        // A budget another program holds is still refused, and nothing is left behind.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(super::save_staged_with(&path, "newer", Some(b"new"), simple).unwrap_err().contains("open in another program"));
+        drop(held);
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| !n.ends_with(".baklog")).collect();
+        names.sort();
+        assert_eq!(names, ["budget.bgt", "budget.bgt.bak"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn non_bmp_text_roundtrips_and_java_surrogates_decode() {
         let s = "Pay \u{1F600} x, \u{e9}";

@@ -81,6 +81,55 @@ fn oversized_config_is_preserved_when_loading_defaults() {
 }
 
 #[test]
+fn two_windows_keep_each_others_settings_and_recent_files() {
+    let dir = TestDir::new();
+    let rc = dir.file(".budgetrc");
+    BudgetConfig { currency_prefix: "CHF".into(), recent_file: vec!["a".into()], ..Default::default() }.save(&rc).unwrap();
+    let mut one = BudgetConfig::load(&rc);
+    let mut one_known = one.clone();
+    let mut two = one.clone();
+    let mut two_known = one.clone();
+    two.add_recent_file("b");
+    two.show_decimals_in_cv = true;
+    two.save_changes(&mut two_known, &rc).unwrap();
+    one.dark_appearance = true;
+    one.add_recent_file("c");
+    one.save_changes(&mut one_known, &rc).unwrap();
+    // The first window saves again without a change of its own, as it does when it closes.
+    one.save_changes(&mut one_known, &rc).unwrap();
+    let saved = BudgetConfig::load(&rc);
+    assert!(saved.show_decimals_in_cv && saved.dark_appearance, "both windows' choices stay");
+    assert_eq!((saved.currency_prefix.as_str(), saved.recent_file), ("CHF", vec!["c".to_string(), "b".into(), "a".into()]));
+    // A file taken off the list stays off.
+    one.recent_file.retain(|f| f != "b");
+    one.save_changes(&mut one_known, &rc).unwrap();
+    assert_eq!(BudgetConfig::load(&rc).recent_file, ["c", "a"]);
+    // Opening files past the end of a full list drops only the oldest.
+    for f in ["d", "e", "f", "g"] { one.add_recent_file(f); one.save_changes(&mut one_known, &rc).unwrap(); }
+    assert_eq!(BudgetConfig::load(&rc).recent_file, ["g", "f", "e", "d", "c"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn settings_that_could_not_be_read_at_the_start_are_not_replaced_by_defaults() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = TestDir::new();
+    let rc = dir.file(".budgetrc");
+    BudgetConfig { currency_prefix: "CHF".into(), recent_file: vec!["a".into()], ..Default::default() }.save(&rc).unwrap();
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&rc).unwrap();
+    let mut config = BudgetConfig::load(&rc);
+    let mut known = config.clone();
+    assert_eq!(config.currency_prefix, "$", "the app starts on the defaults");
+    config.add_recent_file("b");
+    assert!(config.save_changes(&mut known, &rc).is_err(), "still held");
+    drop(held);
+    config.save_changes(&mut known, &rc).unwrap();
+    let saved = BudgetConfig::load(&rc);
+    assert_eq!((saved.currency_prefix.as_str(), saved.recent_file), ("CHF", vec!["b".to_string(), "a".into()]));
+}
+
+#[test]
 fn new_file_preserves_legacy_latin1_bytes() {
     let dir = TestDir::new();
     let path = dir.file("new.bgt");

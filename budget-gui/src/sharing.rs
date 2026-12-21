@@ -740,6 +740,7 @@ impl App {
                 self.sharing.saved_key = false;
                 self.sharing.creating = false;
                 self.sharing.error = None;
+                self.forget_discarded();
                 self.file = None;
                 self.saved_bytes = None;
                 self.password.zeroize();

@@ -287,7 +287,7 @@ fn load_budget(read: &file_probe::Reader, path: &Path, bytes: Option<Vec<u8>>, p
         Ok(bytes) => bytes,
         Err(e) => return Loaded::Failed(e.to_string(), has_backup()),
     };
-    let text = bgt::latin1_decode(&bytes);
+    let text = bgt::decode_text(&bytes);
     if password.is_none() && bgt::is_encrypted_text(&text) { return Loaded::Locked(bytes, None); }
     let cur = Cal::from_int(s.month);
     let mut cut_short = false;
@@ -434,6 +434,8 @@ struct DayDialogInput {
 struct App {
     sharing: sharing::SharedUi,
     cfg: BudgetConfig,
+    /// The settings as last read or saved, so a save writes only what changed in this window.
+    cfg_known: BudgetConfig,
     rc_path: PathBuf,
     /// Switches `today` when the local date changes (fixed with `--today`).
     date_watch: DateWatch,
@@ -449,6 +451,8 @@ struct App {
     focus_return: Option<egui::Id>,
     /// Keeps a recovery copy of unsaved edits.
     journal: recovery::Journal,
+    /// A budget whose unsaved changes were given up on, until another one takes its place.
+    discarded: Option<PathBuf>,
     /// The steps Undo and Redo walk through.
     undo: undo::History,
     db: Option<BudgetDb>,
@@ -530,8 +534,8 @@ impl App {
             sharing: sharing::SharedUi::default(),
             date_watch: if cli.today.is_some() { DateWatch::fixed() } else { DateWatch::system() },
             files: FileProbes::default(), auto_open: None, opening: None, edits: 0, focus_return: None,
-            journal: recovery::Journal::new(recovery::app_dir().join("recovery")), undo: undo::History::default(),
-            cfg, rc_path, db: None, file: None, password: None, cur, today: cli.today.unwrap_or_else(|| Cal::today().get()),
+            journal: recovery::Journal::new(recovery::app_dir().join("recovery")), discarded: None, undo: undo::History::default(),
+            cfg_known: cfg.clone(), cfg, rc_path, db: None, file: None, password: None, cur, today: cli.today.unwrap_or_else(|| Cal::today().get()),
             saved_bytes: None, dirty: false, dialogs: Dialogs::default(), drag_month_hover: None,
             show_payments: false, payment_list: payment_list::PaymentList::default(), allow_close: false,
             filter_text: String::new(), filter: None, filter_error: None, generation: 0, month: None, view: None, haystacks: None,
@@ -853,6 +857,7 @@ impl App {
                 let unprotected = encrypted_now && password.is_none();
                 db.file_name = Some(budget.display().to_string());
                 self.adopt(*db, &budget, password, baseline);
+                if recovery::is_copy(path) { self.journal.restored(path); }
                 self.dirty = true;
                 self.edits += 1;
                 // This draft writes to the same place as a copy nobody has answered for yet.
@@ -891,8 +896,10 @@ impl App {
             job.offer = Some(offer);
             self.opening = Some(job);
         } else {
-            self.journal.remove(&offer.budget);
-            // A draft already on screen, from a backup, now has the copy to itself.
+            self.journal.discard(&offer.file);
+            // Another window may have left unsaved work of its own.
+            let current = self.saved_bytes.as_deref().filter(|_| self.file.as_deref() == Some(offer.budget.as_path())).map(recovery::fingerprint);
+            self.offer_recovery(&offer.budget, current);
             if self.dirty { self.journal_edit(); }
         }
     }
@@ -957,6 +964,7 @@ impl App {
         if self.db.is_some() && self.file.as_deref() != Some(path) {
             self.reset_searches();
         }
+        self.forget_discarded();
         self.journal.clear();
         self.sharing.disconnect();
         self.db = Some(db);
@@ -1027,7 +1035,7 @@ impl App {
         self.cfg.recent_file.retain(|f| recent_key(Path::new(f)) != key);
         self.cfg.last_file_name = Some(path.display().to_string());
         self.cfg.add_recent_file(&path.display().to_string());
-        let _ = self.cfg.save(&self.rc_path);
+        let _ = self.cfg.save_changes(&mut self.cfg_known, &self.rc_path);
     }
 
     /// saveRc on exit: preferences and the last file survive a close without a budget save.
@@ -1035,7 +1043,7 @@ impl App {
         if self.screenshot.is_some() { return; }
         if let Some(f) = &self.file { self.cfg.last_file_name = Some(f.display().to_string()); }
         self.cfg.show_monthly_breakdown = self.show_summary;
-        let _ = self.cfg.save(&self.rc_path);
+        let _ = self.cfg.save_changes(&mut self.cfg_known, &self.rc_path);
     }
 
     fn save_to(&mut self, path: &Path, expected: Option<&[u8]>) -> bool {
@@ -2086,10 +2094,16 @@ impl App {
         if self.journal.take_failure() { self.warn("Unsaved work could not be copied for recovery. Save soon."); }
     }
 
-    /// Unsaved changes were given up on: their recovery copy goes too.
+    /// Unsaved changes were given up on: their recovery copy goes too, but not before they leave the
+    /// screen. Opening something else can still fail or be cancelled at its password.
     fn discard_unsaved(&mut self, action: PendingAction, ctx: &egui::Context) {
-        if let Some(path) = self.file.clone() { self.forget_copy(&path); }
+        self.discarded = self.file.clone();
+        if matches!(action, PendingAction::Close | PendingAction::CloseBudget) { self.forget_discarded(); }
         self.perform_pending(action, ctx);
+    }
+
+    fn forget_discarded(&mut self) {
+        if let Some(path) = self.discarded.take() { self.forget_copy(&path); }
     }
 
     fn new_payment(&mut self, date: i32) {
@@ -3043,8 +3057,8 @@ mod lifecycle_tests {
         let app = App {
             sharing: sharing::SharedUi::default(),
             date_watch: DateWatch::fixed(), files: FileProbes::default(), auto_open: None, opening: None, edits: 0, focus_return: None,
-            journal: recovery::Journal::new(dir.join("recovery")), undo: undo::History::default(),
-            cfg, rc_path: dir.join(".budgetrc"), db: Some(db), file: Some(dir.join("current.bgt")), password: None,
+            journal: recovery::Journal::new(dir.join("recovery")), discarded: None, undo: undo::History::default(),
+            cfg_known: cfg.clone(), cfg, rc_path: dir.join(".budgetrc"), db: Some(db), file: Some(dir.join("current.bgt")), password: None,
             saved_bytes: Some(b"previous budget".to_vec()), dirty: true, dialogs: Dialogs::default(), drag_month_hover: None,
             show_payments: false, payment_list: payment_list::PaymentList::default(), allow_close: false, cur, today: 20261027,
             filter_text: String::new(), filter: None, filter_error: None, generation: 0, month: None, view: None, haystacks: None,

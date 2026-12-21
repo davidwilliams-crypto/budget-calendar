@@ -458,17 +458,56 @@ impl BudgetConfig {
     }
 
     /// `Config.load`: a missing or unreadable file yields the defaults.
-    pub fn load(path: &Path) -> BudgetConfig {
-        match crate::bgt::read_limited(path, MAX_CONFIG_BYTES) {
-            Ok(b) => {
-                // A hand edit in Notepad may have added a byte-order mark: it is not part of the first key.
-                let text = crate::bgt::latin1_decode(&b);
-                let mut c = BudgetConfig::from_properties(&parse_properties(crate::bgt::strip_bom(&text)));
-                c.clamp_after_load();
-                c
+    pub fn load(path: &Path) -> BudgetConfig { Self::try_load(path).unwrap_or_default() }
+
+    /// The settings file, the defaults when there is none, or the reason it cannot be read now.
+    fn try_load(path: &Path) -> std::io::Result<BudgetConfig> {
+        let bytes = match crate::bgt::read_limited(path, MAX_CONFIG_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BudgetConfig::default()),
+            Err(e) => return Err(e),
+        };
+        // A hand edit in Notepad may have added a byte-order mark: it is not part of the first key.
+        let text = crate::bgt::latin1_decode(&bytes);
+        let mut c = BudgetConfig::from_properties(&parse_properties(crate::bgt::strip_bom(&text)));
+        c.clamp_after_load();
+        Ok(c)
+    }
+
+    /// Saves what changed here since `known`, the settings as last read or saved by this window, over
+    /// what the file holds now. Another window's changes stay, and so does a file that could not be
+    /// read when the app started: its settings were never seen, so they cannot be written back.
+    pub fn save_changes(&mut self, known: &mut BudgetConfig, path: &Path) -> Result<(), String> {
+        if path.exists() {
+            let mut merged = Self::try_load(path).map_err(|e| format!("The settings file cannot be read, so it was left as it is: {e}"))?;
+            let recents = |k: &str| k.starts_with("recentFile");
+            let (mine, before) = (self.to_properties(), known.to_properties());
+            for (k, v) in mine.iter().filter(|(k, _)| !recents(k)) {
+                if !before.iter().any(|(old, was)| old == k && was == v) { merged.set_key(k, v); }
             }
-            Err(_) => BudgetConfig::default(),
+            if self.last_file_name.is_none() && known.last_file_name.is_some() { merged.last_file_name = None; }
+            merged.merge_recent_files(&self.recent_file, &known.recent_file);
+            merged.save(path)?;
+            self.recent_file = merged.recent_file;
+        } else {
+            self.save(path)?;
         }
+        *known = self.clone();
+        Ok(())
+    }
+
+    /// Repeats on this list what turned `before` into `after`: files opened move to the front, and
+    /// files removed go.
+    fn merge_recent_files(&mut self, after: &[String], before: &[String]) {
+        // Opening a file puts it first, so the opened ones are the shortest front part of `after` that
+        // leaves the rest in its earlier order. Entries that fell off the end of a full list were not removed.
+        let opened = (0..=after.len()).find(|&n| {
+            let mut rest = before.iter().filter(|f| !after[..n].contains(f));
+            after[n..].iter().all(|f| rest.any(|r| r == f))
+        }).unwrap_or(after.len());
+        let full = after.len() >= MAX_RECENT_FILES;
+        self.recent_file.retain(|f| after.contains(f) || !before.contains(f) || full);
+        for f in after[..opened].iter().rev() { self.add_recent_file(f); }
     }
 
     /// `Config.saveProperties`, with the file replaced through a temporary file beside it so a failed

@@ -211,6 +211,20 @@ fn utf8_byte_order_mark_is_skipped() {
 }
 
 #[test]
+fn a_budget_edited_in_notepad_keeps_its_accents() {
+    let body = "v,2\n:\n=,\n-10.0, Citt\u{e0}, 20260101, 1m, 5, 20260101, 48,  , $Caf\u{e9} \u{20ac}\n## END-OF-DATA; line_no=5 ##";
+    let latin1: Vec<u8> = body.replace('\u{20ac}', "E").chars().map(|c| c as u8).collect();
+    for (bytes, category) in [(body.as_bytes().to_vec(), "Caf\u{e9} \u{20ac}"), ([b"\xEF\xBB\xBF".as_slice(), body.as_bytes()].concat(), "Caf\u{e9} \u{20ac}"), (latin1, "Caf\u{e9} E")] {
+        let l = bgt::load_str(&bgt::decode_text(&bytes), 20260101, None).unwrap_or_else(|l| panic!("{}", l.log));
+        assert_eq!((l.payments[0].description.as_str(), l.payments[0].category.as_deref()), ("Citt\u{e0}", Some(category)));
+    }
+    // The legacy comma and line-break bytes are not UTF-8, so such a file is read as before.
+    assert_eq!(bgt::decode_text(b"v,2\n:a\xFFb\xFEc"), "v,2\n:a\u{ff}b\u{fe}c");
+    // An encrypted file's bytes are data, whatever they happen to spell.
+    assert_eq!(bgt::decode_text(b"#db*encrypted\n\xC3\xA9").chars().count(), b"#db*encrypted\n\xC3\xA9".len());
+}
+
+#[test]
 fn option_dates_must_be_real_calendar_days() {
     // 20260230 used to load silently as 2 March, and a space inside an option date is not a date.
     for opt in ["20260230", "20260230:5", "20260230=note", "20261301", "20260001", "20260431", "20230229", "2026030 :5"] {

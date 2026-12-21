@@ -1,5 +1,6 @@
 //! Saving a budget or the settings must keep what the user set up around the file: who may read
-//! it, and the file a link points to.
+//! it, and the file a link points to. Both only exist this way on Unix.
+#![cfg(unix)]
 
 use budget_core::bgt;
 use budget_core::config::BudgetConfig;
@@ -15,7 +16,6 @@ fn test_dir(name: &str) -> PathBuf {
 
 /// A budget readable only by its owner must not become readable by others when it is saved, and
 /// neither may the backup of its previous contents.
-#[cfg(unix)]
 #[test]
 fn saving_keeps_the_file_permissions_of_the_budget_and_settings() {
     use std::os::unix::fs::PermissionsExt;
@@ -42,7 +42,6 @@ fn saving_keeps_the_file_permissions_of_the_budget_and_settings() {
 
 /// Saving through a symbolic link writes the file it points to; it must not replace the link with
 /// a separate copy and leave the linked file behind with the old contents.
-#[cfg(unix)]
 #[test]
 fn saving_through_a_symbolic_link_updates_the_linked_file() {
     let dir = test_dir("symlink");
@@ -57,6 +56,7 @@ fn saving_through_a_symbolic_link_updates_the_linked_file() {
     assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link was replaced by a regular file");
     assert_eq!(fs::read_to_string(&real).unwrap(), "v,2\nnew", "the linked budget was not updated");
     assert_eq!(fs::read_to_string(shared.join("home.bgt.bak")).unwrap(), "v,2\nold");
+    assert_eq!(bgt::list_backups(&link).len(), 1, "the backup is found through the link");
 
     let real_rc = shared.join("budgetrc");
     let link_rc = dir.join(".budgetrc");
