@@ -1237,6 +1237,31 @@ impl App {
                         ui.add_enabled_ui(false, |ui| { theme::secondary_button(ui, label, &t).on_disabled_hover_text(detail); });
                     }
                 }
+                // Laid out from the right edge, so the last menu comes first: they read File, Edit, View, Reports.
+                if let Some(result) = reports::menu(ui, &t, self.db.as_mut(), &self.cur, &self.cfg, self.generation) {
+                    match result { Ok(done) => self.notify(done), Err(e) => self.fail(e) }
+                }
+                theme::menu(ui, "View", |ui| {
+                    let mut dark = self.dark;
+                    if ui.checkbox(&mut dark, "Dark appearance").clicked() { ui.close(); self.set_dark(ui.ctx(), dark); }
+                    if ui.checkbox(&mut self.show_summary, "Monthly breakdown on wide screens").clicked() { self.save_config(); }
+                    if ui.checkbox(&mut self.cfg.show_decimals_in_cv, "Show cents in calendar").clicked() { self.view = None; self.save_config(); }
+                    ui.separator();
+                    if ui.button("Calendar legend…").clicked() { self.dialogs.legend = true; ui.close(); }
+                    if ui.button("About and version history…").clicked() { self.dialogs.about = true; ui.close(); }
+                    ui.separator();
+                    if menu_item(ui, "Keyboard shortcuts", "F1").clicked() { self.dialogs.shortcuts = true; ui.close(); }
+                });
+                theme::menu(ui, "Edit", |ui| {
+                    ui.set_min_width(210.0);
+                    for (back, shortcut) in [(true, "Ctrl+Z"), (false, "Ctrl+Y")] {
+                        let (text, blocked) = self.history_item(back);
+                        if ui.add_enabled(blocked.is_none(), menu_btn(&text, shortcut)).on_disabled_hover_text(blocked.unwrap_or_default()).clicked() {
+                            ui.close();
+                            self.step_history(back);
+                        }
+                    }
+                });
                 theme::menu(ui, "File", |ui| {
                     ui.set_min_width(210.0);
                     if menu_item(ui, "Open budget…", "Ctrl+O").clicked() { ui.close(); self.open_dialog(); }
@@ -1264,30 +1289,6 @@ impl App {
                     }
                     if ui.button("Close app").clicked() { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); }
                 });
-                theme::menu(ui, "Edit", |ui| {
-                    ui.set_min_width(210.0);
-                    for (back, shortcut) in [(true, "Ctrl+Z"), (false, "Ctrl+Y")] {
-                        let (text, blocked) = self.history_item(back);
-                        if ui.add_enabled(blocked.is_none(), menu_btn(&text, shortcut)).on_disabled_hover_text(blocked.unwrap_or_default()).clicked() {
-                            ui.close();
-                            self.step_history(back);
-                        }
-                    }
-                });
-                theme::menu(ui, "View", |ui| {
-                    let mut dark = self.dark;
-                    if ui.checkbox(&mut dark, "Dark appearance").clicked() { ui.close(); self.set_dark(ui.ctx(), dark); }
-                    if ui.checkbox(&mut self.show_summary, "Monthly breakdown on wide screens").clicked() { self.save_config(); }
-                    if ui.checkbox(&mut self.cfg.show_decimals_in_cv, "Show cents in calendar").clicked() { self.view = None; self.save_config(); }
-                    ui.separator();
-                    if ui.button("Calendar legend…").clicked() { self.dialogs.legend = true; ui.close(); }
-                    if ui.button("About and version history…").clicked() { self.dialogs.about = true; ui.close(); }
-                    ui.separator();
-                    if menu_item(ui, "Keyboard shortcuts", "F1").clicked() { self.dialogs.shortcuts = true; ui.close(); }
-                });
-                if let Some(result) = reports::menu(ui, &t, self.db.as_mut(), &self.cur, &self.cfg, self.generation) {
-                    match result { Ok(done) => self.notify(done), Err(e) => self.fail(e) }
-                }
             });
         });
         ui.add_space(6.0);
@@ -4849,6 +4850,21 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn the_menus_read_file_edit_view_reports_from_the_left() {
+        let (mut app, dir) = fixture();
+        let ctx = gui(&app);
+        frame(&mut app, &ctx, vec![], false);
+        let output = frame(&mut app, &ctx, vec![], false);
+        let left = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.x),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{label} must be painted"));
+        let places: Vec<f32> = ["File", "Edit", "View", "Reports"].into_iter().map(left).collect();
+        assert!(places.windows(2).all(|pair| pair[0] < pair[1]), "{places:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn icon_buttons_and_search_boxes_have_names_for_screen_readers() {
         let (mut app, dir) = fixture();
         app.dirty = false;
@@ -4896,8 +4912,10 @@ mod lifecycle_tests {
             let output = frame(&mut app, &ctx, vec![], false);
             let texts = rendered_text(&output);
             let (close, quit) = (text_center(&texts, |s| s == "Close budget").unwrap(), text_center(&texts, |s| s == "Close app").unwrap());
-            // Separators are horizontal lines spanning the menu (not the wider calendar grid lines behind it).
-            let lines = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. }
+            // Separators are horizontal lines spanning the menu. The menu is its own layer, painted after the
+            // calendar, so what comes before its first item is the grid behind it.
+            let menu = output.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.job.text == "Open budget…")).expect("the menu is painted");
+            let lines = output.shapes[menu..].iter().filter(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. }
                 if (points[0].y - points[1].y).abs() < 0.5 && points[0].y > close.y && points[0].y < quit.y
                     && (100.0..400.0).contains(&(points[1].x - points[0].x).abs()) && points[0].x.min(points[1].x) <= close.x && close.x <= points[0].x.max(points[1].x))).count();
             assert_eq!(lines, if recent { 2 } else { 1 }, "recent: {recent}");
