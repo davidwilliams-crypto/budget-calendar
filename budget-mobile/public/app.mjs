@@ -869,6 +869,27 @@ async function synchronize() {
       await synced();
     }
     if (!current() || sheet.open) return;
+    // Automatic checks ask for the revision alone and download the encrypted budget only when it
+    // differs. Sync now always downloads and verifies everything. A service without this route, or a
+    // failed check, falls back to the full download.
+    if (!syncAsked && budget?.payload && budget.revision === localState.value.revision) {
+      try {
+        const polled = await api(`/budgets/${id}/revision`);
+        if (!current() || sheet.open) return;
+        if (
+          polled?.id === id &&
+          polled.revision === localState.value.revision &&
+          polled.updatedAt === budget.updatedAt
+        ) {
+          syncError = '';
+          await synced();
+          return;
+        }
+      } catch (error) {
+        if (!current() || sheet.open) return;
+        if (error instanceof OfflineError || error.status === 401) throw error;
+      }
+    }
     const remote = await api(`/budgets/${id}`);
     if (!current() || sheet.open) return;
     if (
@@ -1490,7 +1511,7 @@ async function reviewHistory(revision) {
   if (!context.current() || page !== 'activity' || sheet.open) return;
   modal(
     `Snapshot · revision ${revision}`,
-    `<p class="lead">${esc(saved.author?.username)} · ${esc(new Date(saved.updatedAt).toLocaleString())}<br>${snapshot.payments.length} entries.</p><section id="history-changes"></section><p class="help">Restoring creates a new revision. Current changes are checked again before sending.</p><form>${footer('Restore this revision')}</form>`,
+    `<p class="lead">${esc(saved.author?.username)} · ${esc(new Date(saved.updatedAt).toLocaleString())}<br>${esc(snapshot.payments.length)} entries.</p><section id="history-changes"></section><p class="help">Restoring creates a new revision. Current changes are checked again before sending.</p><form>${footer('Restore this revision')}</form>`,
     async () => {
       if (!context.current()) return;
       if (!(await queueReplacement(snapshot, 'Historical snapshot restored'))) return;

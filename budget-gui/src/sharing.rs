@@ -94,6 +94,10 @@ enum Event {
         operation: Option<String>,
         result: Result<Remote, client::ServiceError>,
     },
+    /// An idle poll found the revision this household already has and downloaded nothing.
+    Unchanged {
+        id: String,
+    },
 }
 
 /// A creation is a durable operation before it is a shared document. Keep its exact encrypted
@@ -145,7 +149,7 @@ impl CreationCandidate {
             role: "owner".into(),
             summary: String::new(),
         };
-        if client::unlock(&remote, &self.recovery_key)? != self.snapshot {
+        if client::unlock(&remote, &self.recovery_key)? != client::as_sealed(&self.snapshot)? {
             return Err("Pending household contents differ from their protected request.".into());
         }
         if !self.passcode.is_empty() {
@@ -905,6 +909,12 @@ impl App {
                         }
                     }
                 }
+                // As after an unchanged full GET: the poll succeeded and nothing else changes.
+                Event::Unchanged { id } => {
+                    if self.sharing.document.as_ref().is_some_and(|d| d.working.id == id) {
+                        self.sharing.sync_error = None;
+                    }
+                }
             }
         }
         if let Some(doc) = self.sharing.staged.take() {
@@ -956,6 +966,7 @@ impl App {
         }
         let id = current.working.id.clone();
         let connection = current.connection.clone();
+        let known = current.revision;
         let prepared = if let Some(first) = current.pending.first() {
             if let Some(request) = &first.request {
                 // A saved immutable request may be retried without re-encryption or another flush.
@@ -989,12 +1000,15 @@ impl App {
                 .map(str::to_string);
             let result = Api::new(connection).and_then(|api| {
                 if let Some(body) = prepared {
-                    api.commit(&id, body)
+                    api.commit(&id, body).map(Some)
                 } else {
-                    api.remote(&id)
+                    api.remote_if_changed(&id, known)
                 }
             });
-            Event::Sync { id, operation, result }
+            match result.transpose() {
+                None => Event::Unchanged { id },
+                Some(result) => Event::Sync { id, operation, result },
+            }
         });
     }
     fn confirm_private(&mut self, ctx: &egui::Context) {
@@ -1451,6 +1465,24 @@ mod tests {
             },
         );
         assert!(app.sharing.sync_error.is_none());
+        assert_eq!(app.sharing.error.as_deref(), Some("Check your passcode."));
+        assert!(app.sharing.status(false).unwrap().contains("up to date"));
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_revision_check_that_finds_nothing_new_clears_an_old_sync_error_only() {
+        let (mut app, dir) = setup();
+        let id = app.sharing.document.as_ref().unwrap().working.id.clone();
+        app.sharing.open = true;
+        app.sharing.error = Some("Check your passcode.".into());
+        app.sharing.sync_error = Some("Cannot reach the sync service.".into());
+        deliver(&mut app, Event::Unchanged { id: uuid::Uuid::new_v4().to_string() });
+        assert!(app.sharing.sync_error.is_some(), "another household's check proves nothing");
+        deliver(&mut app, Event::Unchanged { id });
+        assert!(app.sharing.sync_error.is_none(), "a reachable service ends the sync error");
         assert_eq!(app.sharing.error.as_deref(), Some("Check your passcode."));
         assert!(app.sharing.status(false).unwrap().contains("up to date"));
         drop(app);
@@ -2487,6 +2519,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn creation_accepts_amounts_json_does_not_read_back_bit_for_bit() {
+        // An unrounded legacy amount: serde_json's default float parser reads it one ulp away.
+        let mut db = budget_core::BudgetDb::new_with_today(&budget_core::Cal::from_int(20261029), 0, false, 20261029);
+        db.adjustments.set_custom_amount(20261030, -107354.81379999999);
+        let snapshot = snapshot_from_db_with_operation(&db, &uuid::Uuid::new_v4().to_string(), "Fixture household", "America/Halifax", None, &uuid::Uuid::new_v4().to_string()).unwrap();
+        let connection = Connection { server: "http://127.0.0.1:8787".into(), token: "fixture-session".into(), user: client::User { id: "fixture".into(), username: "fixture".into() } };
+        let mut candidate = CreationCandidate::new(connection, client::generate_recovery_key(), String::new(), snapshot.clone()).unwrap();
+        assert_eq!(candidate.snapshot, snapshot);
+        candidate.validate().unwrap();
+    }
     fn creation(app: &App) -> CreationCandidate {
         let doc = app.sharing.document.as_ref().unwrap();
         let mut snapshot = doc.working.clone();

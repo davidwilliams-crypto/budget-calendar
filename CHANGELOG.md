@@ -29,6 +29,42 @@ A new look from the Framer Remix design system, in the app and in the installer.
 - **Custom colours still win:** a `.budgetrc` that sets its own colours keeps them, as before.
 - **Installer:** setup is now white on black, with new artwork of the month grid and today in lime. If Budget Calendar is already installed, setup says **Update Budget Calendar**, names the old and new versions, keeps the existing folder and skips the folder page. Headings are in sentence case.
 
+## [0.11.6] - 2026-11-15
+
+Shared budgets check for changes without downloading the whole budget each time.
+
+- **Lighter sync checks:** the desktop app and the phone now ask the server only for the shared budget's revision number on each automatic check, and download the full encrypted budget only when another device has changed it. An idle budget no longer downloads its full contents every few seconds. The server answers the new check (`GET /api/budgets/:id/revision`) with the same sign-in and access rules as a full download, and sends no budget contents.
+- **Sync now still downloads everything:** on the phone, tapping **Sync now** always fetches the full budget, so a manual sync remains a complete refresh.
+- If the revision check fails for any reason other than an expired sign-in or being offline, the app falls back to the full download, as before.
+
+## [0.11.5] - 2026-11-15
+
+Shared budgets keep every amount exactly as it was written.
+
+- **Exact amounts through sync and the phone:** the desktop app and the phone's calculation engine now read amounts back from shared-budget data exactly. Before, about one in thirteen unrounded amounts (such as balances carried over from older budget files) came back changed in the last digit, for example −107,354.81379999999 as −107,354.8138. That could make an untouched payment look edited after a sync, and it was the root cause of the stuck-sync problem worked around in 0.11.3. Amounts typed in the app, which are rounded to cents, were never affected.
+
+## [0.11.4] - 2026-11-15
+
+Release tooling hardening; the app itself is unchanged from 0.11.3.
+
+- **Release archives hold only committed sources:** `scripts/archive-release.ps1` now also refuses to archive when any release input is untracked, ignored or differs from the commit, decided by git exit codes. Before, a gitignored local file inside a release folder (such as `scripts/.env.local.ps1`) could be zipped into `source.zip`, and a change to an unusually named file could slip past the "committed sources only" check.
+- **No write token on disk during builds:** the CI and release workflows check out without persisting the job token in `.git/config`, so the tests, browser tests and npm packages that run afterwards cannot read it.
+- **Validated release version:** the release workflow accepts only a plain semantic version from `budget-gui/Cargo.toml` before using it in later steps and file names.
+- **Pinned signing actions:** `azure/login` and `azure/artifact-signing-action` are pinned to the commits of their v3 and v2.0.0 tags, so a moved tag cannot change what signs a release.
+
+## [0.11.3] - 2026-11-15
+
+A review pass that fixes defects found across the app, the shared-budget sync and the phone app. Each fix comes with a test that failed before it.
+
+- **Shared budgets no longer get stuck:** a shared budget holding an amount with many decimal places (for example one carried over from an older budget file) could leave its unsynced edits waiting forever, because the confirmation from the server was read back a hair different and rejected. The same check stopped such a budget from being shared at all. Both now compare the values as they were actually sent.
+- **"From this date on" never rewrites the past:** on the phone, changing a payment from a date after its last scheduled occurrence used to apply the change to every earlier transaction too. It is now refused with the existing "apply it to all occurrences instead" message when earlier transactions would change.
+- **Month-end payments follow amount changes:** a payment moved earlier by the weekend rule across a month end (1 February paid on Friday 30 January) kept its old amount after a "this and all future" amount change.
+- **Phone recovery key:** after unlocking or creating a household on a phone, **Show recovery key** is offered again, so changing the passcode no longer asks for the key you just entered. Reviewing an old snapshot shows its payment count as text, never as page markup.
+- **File checks:** **Check again** on a recent budget can no longer be overruled by an older, slower check, such as one that hung on a network share and later reported the file missing.
+- **Saving on Linux and macOS builds:** a save keeps the budget's file permissions (a private budget stays private, and so does its backup) and saving through a symbolic link updates the linked file instead of replacing the link.
+- **Keyboard:** typing "?" or pressing F1 in the Shared budget panel no longer opens the keyboard-shortcuts sheet over it. `--month` outside the years 1000–9999 is ignored instead of opening a month the arrows cannot leave.
+- **Phone engine:** the desktop's reference engine answers a request that is not UTF-8 the same way the phone's engine does instead of stopping.
+
 ## [0.11.1] - 2026-11-04
 
 A polish pass: the monthly chores take fewer clicks, searches answer "how much?", and a first budget starts from your real balance.

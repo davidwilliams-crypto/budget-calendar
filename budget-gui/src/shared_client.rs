@@ -55,6 +55,13 @@ pub struct Remote {
     pub role: String,
     pub summary: String,
 }
+#[derive(Clone, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionInfo {
+    pub id: String,
+    pub revision: u64,
+    pub updated_at: String,
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Pending {
     pub operation_id: String,
@@ -231,6 +238,15 @@ impl Api {
         let response = self.request("POST", &format!("/api/budgets/{id}/commits"), Some(body.clone()))?;
         confirmed_receipt(id, &body, response).map_err(local_error)
     }
+    /// The household's current revision without its encrypted snapshot.
+    pub fn revision(&self,id:&str)->Result<RevisionInfo,ServiceError>{
+        validate_budget_id(id).map_err(local_error)?;
+        serde_json::from_value(self.request("GET",&format!("/api/budgets/{id}/revision"),None)?).map_err(|_|local_error("Invalid shared-budget revision response."))
+    }
+    /// The full snapshot when the service's revision differs from `known`; `None` when it is the same.
+    pub fn remote_if_changed(&self,id:&str,known:u64)->Result<Option<Remote>,ServiceError>{
+        if snapshot_needed(id,known,self.revision(id))?{self.remote(id).map(Some)}else{Ok(None)}
+    }
     /// The household's passcode wrap, or `None` when it has no passcode yet.
     pub fn passcode_slot(&self, id: &str) -> Result<Option<budget_core::passcode::PasscodeSlot>, ServiceError> {
         validate_budget_id(id).map_err(local_error)?;
@@ -268,6 +284,20 @@ impl Api {
             Some(json!({"expectedSlot":previous})),
         )
         .map(|_| ())
+    }
+}
+/// Whether a poll must download the full snapshot after asking for the revision alone. Only the
+/// same revision of the same household skips it. A failed probe falls back to the full fetch, as
+/// against a service without the revision route, except an expired session, which it reports.
+pub fn snapshot_needed(
+    id: &str,
+    known: u64,
+    probe: Result<RevisionInfo, ServiceError>,
+) -> Result<bool, ServiceError> {
+    match probe {
+        Ok(info) => Ok(info.id != id || info.revision != known),
+        Err(error) if error.status == 401 => Err(error),
+        Err(_) => Ok(true),
     }
 }
 
@@ -363,6 +393,12 @@ fn encode_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>, String> {
         return Err("This budget exceeds the encrypted synchronization size limit.".into());
     }
     Ok(bytes)
+}
+/// The snapshot as every device decodes it from its sealed JSON. Compare decoded with decoded, so
+/// that a value JSON cannot carry exactly never makes a confirmed change look different.
+pub fn as_sealed(snapshot: &Snapshot) -> Result<Snapshot, String> {
+    serde_json::from_slice(&encode_snapshot(snapshot)?)
+        .map_err(|_| "The shared budget has an unsupported format.".into())
 }
 pub fn seal(snapshot: &Snapshot, key: &str, revision: u64) -> Result<Value, String> {
     let key = Zeroizing::new(key_bytes(key)?);
@@ -501,11 +537,11 @@ impl SharedDocument {
             return Err("Unexpected acknowledgement revision.".into());
         }
         let snapshot = unlock(&remote, &self.recovery_key)?;
-        if self.pending[0].snapshot != snapshot {
+        if as_sealed(&self.pending[0].snapshot)? != snapshot {
             return Err("Acknowledged contents differ from the pending change.".into());
         }
-        self.pending.remove(0);
-        self.baseline = snapshot;
+        // Keep the exact values this device sent, which its open budget still holds.
+        self.baseline = self.pending.remove(0).snapshot;
         self.revision = remote.revision;
         self.last_sync = remote.updated_at;
         self.role = remote.role;
@@ -1140,6 +1176,27 @@ mod tests {
         assert_eq!(d.prepare().unwrap().unwrap()["expectedRevision"], 2);
     }
     #[test]
+    fn acknowledging_a_commit_accepts_amounts_json_does_not_read_back_bit_for_bit() {
+        // An unrounded legacy amount that serde_json's default float parser read one ulp away; with
+        // the float_roundtrip feature it must read back exactly, and acknowledging stays exact too.
+        let amount = -107354.81379999999_f64;
+        let read: f64 = serde_json::from_str(&serde_json::to_string(&amount).unwrap()).unwrap();
+        assert_eq!(read.to_bits(), amount.to_bits(), "serde_json must read amounts back exactly (float_roundtrip)");
+        let s = fixture(); let key = generate_recovery_key();
+        let mut d = SharedDocument::open(connection(), key.clone(), remote(&s, &key, 1)).unwrap();
+        let mut edited = s.clone(); edited.adjustments.set_custom_amount(20261030, amount);
+        d.capture(edited.clone()).unwrap();
+        let request = d.prepare().unwrap().unwrap();
+        // The service echoes the exact sealed payload in its receipt.
+        let receipt = Remote { id: s.id.clone(), name: s.name.clone(), revision: 2, payload: request["payload"].clone(),
+            updated_at: "fixture-2".into(), role: "owner".into(), summary: "Updated shared budget".into() };
+        d.acknowledge(receipt, request["operationId"].as_str().unwrap()).unwrap();
+        assert!(d.pending.is_empty()); assert_eq!(d.revision, 2);
+        assert_eq!(d.working, edited); assert_eq!(d.baseline, edited);
+        // The unchanged budget saved again queues nothing new.
+        d.capture(edited).unwrap(); assert!(d.pending.is_empty());
+    }
+    #[test]
     fn an_unsyncable_snapshot_is_refused_before_changing_the_working_copy_or_pending_request() {
         let s = fixture();
         let key = generate_recovery_key();
@@ -1390,6 +1447,56 @@ mod tests {
         assert_eq!(merged.adjustments.get_note(20261030).as_deref(), Some("Keep this"));
     }
     #[test]
+    fn an_idle_poll_downloads_the_snapshot_only_when_the_revision_differs() {
+        let id = "94dc206f-8f43-4e28-941b-a9bd4c4847da";
+        let probe = |revision: u64| Ok(RevisionInfo { id: id.into(), revision, updated_at: "fixture".into() });
+        assert!(!snapshot_needed(id, 3, probe(3)).unwrap(), "the same revision needs no download");
+        assert!(snapshot_needed(id, 3, probe(4)).unwrap(), "a newer revision is downloaded");
+        assert!(snapshot_needed(id, 3, probe(2)).unwrap(), "an older revision is downloaded and judged as before");
+        let other = Ok(RevisionInfo { id: "0f7f4b52-5e2a-4b8c-9a39-2f4d2b8e7c11".into(), revision: 3, updated_at: "fixture".into() });
+        assert!(snapshot_needed(id, 3, other).unwrap(), "another household's revision proves nothing");
+        let failed = |status: u16| Err(ServiceError { status, message: "fixture".into(), current: None });
+        for status in [0, 404, 429, 500, 503] { assert!(snapshot_needed(id, 3, failed(status)).unwrap(), "{status} falls back to the full fetch"); }
+        assert_eq!(snapshot_needed(id, 3, failed(401)).unwrap_err().status, 401, "an expired session is reported as the full fetch reports it");
+    }
+    /// Answers each connection in turn with the next fixture response and returns the request lines.
+    fn fixture_service(responses: Vec<(&'static str, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || responses.into_iter().map(|(status, body)| {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut bytes = Vec::new(); let mut buffer = [0u8; 4096];
+            while !bytes.windows(4).any(|v| v == b"\r\n\r\n") { let count = stream.read(&mut buffer).unwrap(); assert!(count > 0); bytes.extend_from_slice(&buffer[..count]); }
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            String::from_utf8_lossy(&bytes).lines().next().unwrap().to_string()
+        }).collect());
+        (origin, server)
+    }
+    #[test]
+    fn remote_if_changed_asks_for_the_revision_first_and_falls_back_to_the_full_fetch() {
+        let s = fixture(); let key = generate_recovery_key(); let id = s.id.clone();
+        let revision = |n: u64| json!({"id": id, "revision": n, "updatedAt": "fixture"}).to_string();
+        let full = serde_json::to_string(&remote(&s, &key, 4)).unwrap();
+        let error = |code: &str| json!({"error": {"code": code, "message": "fixture refusal"}}).to_string();
+        let (origin, server) = fixture_service(vec![
+            ("200 OK", revision(3)),
+            ("200 OK", revision(4)), ("200 OK", full.clone()),
+            ("404 Not Found", error("not_found")), ("200 OK", full.clone()),
+            ("200 OK", "[]".into()), ("200 OK", full.clone()),
+            ("401 Unauthorized", error("unauthenticated")),
+        ]);
+        let mut connection = connection(); connection.server = origin;
+        let api = Api::new(connection).unwrap();
+        assert!(api.remote_if_changed(&id, 3).unwrap().is_none(), "an unchanged household downloads nothing");
+        assert_eq!(api.remote_if_changed(&id, 3).unwrap().unwrap().revision, 4);
+        assert_eq!(api.remote_if_changed(&id, 3).unwrap().unwrap().revision, 4, "a service without the route still syncs");
+        assert_eq!(api.remote_if_changed(&id, 3).unwrap().unwrap().revision, 4, "an unreadable revision still syncs");
+        assert_eq!(api.remote_if_changed(&id, 3).unwrap_err().status, 401);
+        let revision_line = format!("GET /api/budgets/{id}/revision HTTP/1.1"); let full_line = format!("GET /api/budgets/{id} HTTP/1.1");
+        assert_eq!(server.join().unwrap(), vec![revision_line.clone(), revision_line.clone(), full_line.clone(), revision_line.clone(), full_line.clone(), revision_line.clone(), full_line, revision_line]);
+    }
+    #[test]
     #[ignore = "Run by the generated three-client HTTP integration fixture"]
     fn native_service_interoperation() {
         let server = std::env::var("BUDGET_TEST_ORIGIN").expect("isolated fixture server");
@@ -1402,6 +1509,15 @@ mod tests {
         let connection = Api::login(&server, "fixture-owner", "fixture-password-12345").unwrap();
         let api = Api::new(connection.clone()).unwrap();
         let remote = api.remote(&id).unwrap();
+        let same = |remote: &Remote| {
+            let probe = api.revision(&id).unwrap();
+            assert_eq!(
+                (probe.id.as_str(), probe.revision, probe.updated_at.as_str()),
+                (remote.id.as_str(), remote.revision, remote.updated_at.as_str())
+            );
+        };
+        same(&remote);
+        assert!(api.remote_if_changed(&id, remote.revision).unwrap().is_none());
         let mut document = SharedDocument::open(connection, key, remote).unwrap();
         assert!(document
             .working
@@ -1426,6 +1542,14 @@ mod tests {
         assert_eq!(
             unlock(&api.remote(&id).unwrap(), &document.recovery_key).unwrap().notes,
             "Windows fixture edit"
+        );
+        let latest = api.remote(&id).unwrap();
+        same(&latest);
+        assert_eq!(latest.revision, document.revision);
+        assert!(api.remote_if_changed(&id, document.revision).unwrap().is_none());
+        assert_eq!(
+            api.remote_if_changed(&id, document.revision - 1).unwrap().unwrap().revision,
+            document.revision
         );
     }
     #[test]
