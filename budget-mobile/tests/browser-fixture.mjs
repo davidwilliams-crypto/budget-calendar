@@ -79,7 +79,15 @@ export async function createBrowserService(options, { native = false } = {}) {
   }
   try {
     service = createBudgetServer({ ...options, publicOrigin: origin });
-    server.on('request', (req, res) => service.server.emit('request', req, res));
+    // While an outage is on, API requests get the HTML error page a proxy sends when the service behind it
+    // is down. Assets and the native origin keep working.
+    let outage = 0;
+    server.on('request', (req, res) => {
+      if (outage && req.url.startsWith('/api/')) {
+        req.resume();
+        res.writeHead(outage, { 'Content-Type': 'text/html' }).end('<html>Bad gateway</html>');
+      } else service.server.emit('request', req, res);
+    });
     // Native integration clients use the same service via its loopback-only
     // development transport. Only the browser is given the temporary TLS pin.
     let nativeOrigin;
@@ -94,7 +102,7 @@ export async function createBrowserService(options, { native = false } = {}) {
         args: ['--ignore-certificate-errors-spki-list=' + pin],
         ...(process.env.BUDGET_CHROME ? { executablePath: process.env.BUDGET_CHROME } : {})
       });
-    return { origin, nativeOrigin, launch, close };
+    return { origin, nativeOrigin, launch, close, setOutage: (status) => (outage = status) };
   } catch (error) {
     await close();
     throw error;

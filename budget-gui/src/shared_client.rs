@@ -131,6 +131,25 @@ pub fn normalize_server(server: &str) -> Result<String, String> {
 pub fn same_server(left: &str, right: &str) -> bool {
     matches!((normalize_server(left),normalize_server(right)),(Ok(left),Ok(right)) if left==right)
 }
+/// One HTTP client for the whole process. Building one starts a runtime thread and loads the
+/// certificate roots, which an idle household used to pay again for every five-second check. A shared
+/// client also resumes its TLS session instead of doing the full handshake each time. Idle connections
+/// are dropped after two seconds, well inside a server's keep-alive time, so a check never writes into
+/// a connection the service is closing; requests made back to back still share one.
+fn http_client() -> Result<reqwest::blocking::Client, ServiceError> {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(8))
+        .pool_idle_timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| local_error("Unable to initialize secure networking."))?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
 pub struct Api {
     connection: Connection,
     client: reqwest::blocking::Client,
@@ -139,13 +158,7 @@ impl Api {
     pub fn new(connection: Connection) -> Result<Self, ServiceError> {
         let mut connection = connection;
         connection.server = normalize_server(&connection.server).map_err(local_error)?;
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| local_error("Unable to initialize secure networking."))?;
-        Ok(Self { connection, client })
+        Ok(Self { connection, client: http_client()? })
     }
     pub fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, ServiceError> {
         if !path.starts_with("/api/") || path.contains("..") || path.contains('?') || path.contains('#') {
@@ -175,8 +188,19 @@ impl Api {
         if bytes.len() > 12 * 1024 * 1024 {
             return Err(local_error("The service response exceeds the supported limit."));
         }
-        let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| local_error("The sync service returned an unreadable response."))?;
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            // An error page from a proxy in front of the service is not JSON. Keep its status, so an
+            // expired session is still recognised and the message says the service answered.
+            Err(_) if !(200..300).contains(&status) => {
+                return Err(ServiceError {
+                    status,
+                    message: format!("The sync service answered with an error ({status}). Try again shortly."),
+                    current: None,
+                })
+            }
+            Err(_) => return Err(local_error("The sync service returned an unreadable response.")),
+        };
         if !(200..300).contains(&status) {
             return Err(ServiceError {
                 status,
@@ -241,7 +265,12 @@ impl Api {
     /// The household's current revision without its encrypted snapshot.
     pub fn revision(&self,id:&str)->Result<RevisionInfo,ServiceError>{
         validate_budget_id(id).map_err(local_error)?;
-        serde_json::from_value(self.request("GET",&format!("/api/budgets/{id}/revision"),None)?).map_err(|_|local_error("Invalid shared-budget revision response."))
+        // An answer that is not a revision means this service has no such route, as a 404 does.
+        serde_json::from_value(self.request("GET", &format!("/api/budgets/{id}/revision"), None)?).map_err(|_| ServiceError {
+            status: 404,
+            message: "Invalid shared-budget revision response.".into(),
+            current: None,
+        })
     }
     /// The full snapshot when the service's revision differs from `known`; `None` when it is the same.
     pub fn remote_if_changed(&self,id:&str,known:u64)->Result<Option<Remote>,ServiceError>{
@@ -287,8 +316,9 @@ impl Api {
     }
 }
 /// Whether a poll must download the full snapshot after asking for the revision alone. Only the
-/// same revision of the same household skips it. A failed probe falls back to the full fetch, as
-/// against a service without the revision route, except an expired session, which it reports.
+/// same revision of the same household skips it. A service without the revision route answers 404 and
+/// gets the full fetch instead. Any other failure would only repeat there: the connection, the session
+/// or the service's own limit is the problem, so it is reported as it is.
 pub fn snapshot_needed(
     id: &str,
     known: u64,
@@ -296,8 +326,8 @@ pub fn snapshot_needed(
 ) -> Result<bool, ServiceError> {
     match probe {
         Ok(info) => Ok(info.id != id || info.revision != known),
-        Err(error) if error.status == 401 => Err(error),
-        Err(_) => Ok(true),
+        Err(error) if error.status == 404 => Ok(true),
+        Err(error) => Err(error),
     }
 }
 
@@ -785,14 +815,23 @@ fn merge_adjustments(
 }
 
 /// Windows protects the complete offline document and session using the current user's DPAPI key.
+#[cfg(all(test, windows))]
 pub fn save_device(path: &Path, document: &SharedDocument) -> Result<(), String> {
+    save_device_copies(&[path], document)
+}
+/// Writes the same protected document to each path, in order, stopping at the first failure. The
+/// document is encoded and protected once however many copies are kept.
+pub fn save_device_copies(paths: &[&Path], document: &SharedDocument) -> Result<(), String> {
     let bytes = Zeroizing::new(serde_json::to_vec(document).map_err(|_| "Unable to encode device state.")?);
     if bytes.len() > MAX_DEVICE_BYTES {
         return Err("Shared device cache exceeds the supported limit.".into());
     }
     let encrypted = protect(&bytes, false)?;
-    write_protected_bytes(path, &encrypted, MAX_DEVICE_BYTES)
-        .map_err(|e| format!("Changes could not be saved to this device: {e}"))
+    for path in paths {
+        write_protected_bytes(path, &encrypted, MAX_DEVICE_BYTES)
+            .map_err(|e| format!("Changes could not be saved to this device: {e}"))?;
+    }
+    Ok(())
 }
 pub fn load_device(path: &Path) -> Result<SharedDocument, String> {
     let bytes = budget_core::bgt::read_limited(path, MAX_DEVICE_BYTES)
@@ -1456,8 +1495,8 @@ mod tests {
         let other = Ok(RevisionInfo { id: "0f7f4b52-5e2a-4b8c-9a39-2f4d2b8e7c11".into(), revision: 3, updated_at: "fixture".into() });
         assert!(snapshot_needed(id, 3, other).unwrap(), "another household's revision proves nothing");
         let failed = |status: u16| Err(ServiceError { status, message: "fixture".into(), current: None });
-        for status in [0, 404, 429, 500, 503] { assert!(snapshot_needed(id, 3, failed(status)).unwrap(), "{status} falls back to the full fetch"); }
-        assert_eq!(snapshot_needed(id, 3, failed(401)).unwrap_err().status, 401, "an expired session is reported as the full fetch reports it");
+        assert!(snapshot_needed(id, 3, failed(404)).unwrap(), "a service without the route gets the full fetch");
+        for status in [0, 401, 429, 500, 503] { assert_eq!(snapshot_needed(id, 3, failed(status)).unwrap_err().status, status, "{status} is reported, not asked again"); }
     }
     /// Answers each connection in turn with the next fixture response and returns the request lines.
     fn fixture_service(responses: Vec<(&'static str, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {

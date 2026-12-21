@@ -38,13 +38,20 @@ export async function loadEngine(url = './budget_engine.wasm') {
     return result.result;
   };
 }
+// One formatter per time zone: every screen asks for today several times, and building a formatter is slow on a phone.
+const zoneFormats = new Map();
 export function householdToday(timeZone, now = new Date()) {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).formatToParts(now);
+  let format = zoneFormats.get(timeZone);
+  if (!format) {
+    format = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    });
+    zoneFormats.set(timeZone, format);
+  }
+  const parts = format.formatToParts(now);
   const get = (k) => parts.find((p) => p.type === k).value;
   return Number(get('year') + get('month') + get('day'));
 }

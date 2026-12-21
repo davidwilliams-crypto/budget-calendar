@@ -353,9 +353,14 @@ pub fn view(month: &Month, db: &mut BudgetDb, cur: &Cal, filter: Option<&Filter>
     MonthView { key, cells, quick: month.quick.clone(), brief, shown, shown_sum, total: month.total, below_min: month.below_min, shares_of_expenses, filtered: true }
 }
 
+/// Category lines the brief summary shows before it folds small ones into "Other…": about what fits
+/// beside the calendar in a 1280 x 800 window.
+const BRIEF_ROWS: usize = 12;
+
 /// The brief summary of `st` and whether its shares are of expenses (the month has no income).
 fn brief(st: &stats::Stats) -> (Vec<BriefRow>, bool) {
-    // brief summary: rows >= 5% of the base, the rest as "Other…"; income first, then disposable income.
+    // Brief summary: every category while there is room for them. In a budget with more, the ones under
+    // 5% of the base are folded into "Other…", smallest first. Income first, then disposable income.
     // 05 §13: shares are of total income, or of total expenses when there is no income, else `?`.
     let base = if st.total_income != 0.0 { st.total_income } else { st.total_expense };
     let pct = |a: f64| (base != 0.0).then(|| a / base * 100.0);
@@ -363,10 +368,17 @@ fn brief(st: &stats::Stats) -> (Vec<BriefRow>, bool) {
     let mut brief = vec![BriefRow { desc: "Total income".into(), amount: st.total_income, pct: pct(st.total_income),
         diff: (snap_to_cent(income_diff).abs() >= 5.0).then_some(income_diff), total: true, filter: ">0".into(), outside: false }];
     let mut other = 0.0;
-    for r in st.income.iter().chain(st.expense.iter()).filter(|r| !r.is_sub) {
-        // A row of exactly 5.00% (to the cent) stays: 75.02 against 1500.40 compares as 75.02 >= 75.02000000000001
-        // in floating point, so the test is on 20 x the row against the base, in whole cents.
-        if snap_to_cent(r.amount.abs() * 20.0 - base.abs()) >= 0.0 {
+    let rows: Vec<&stats::Row> = st.income.iter().chain(st.expense.iter()).filter(|r| !r.is_sub).collect();
+    // A row of exactly 5.00% (to the cent) is not small: 75.02 against 1500.40 compares as 75.02 >= 75.02000000000001
+    // in floating point, so the test is on 20 x the row against the base, in whole cents.
+    let mut small: Vec<usize> = (0..rows.len()).filter(|&i| snap_to_cent(rows[i].amount.abs() * 20.0 - base.abs()) < 0.0).collect();
+    small.sort_by(|&a, &b| rows[b].amount.abs().total_cmp(&rows[a].amount.abs()));
+    // "Other…" takes a line itself, so it always stands for at least two categories.
+    let room = if rows.len() <= BRIEF_ROWS { small.len() } else { (BRIEF_ROWS - 1).saturating_sub(rows.len() - small.len()) };
+    let folded = &small[room.min(small.len())..];
+    let folded = if folded.len() == 1 { &[][..] } else { folded };
+    for (i, r) in rows.iter().enumerate() {
+        if !folded.contains(&i) {
             let diff = r.amount - r.planned_amount;
             let filter = if r.pmt.is_some() { format!("desc:{}", esc(r.key.trim())) } else { format!("cat:{}", esc(&r.key)) };
             brief.push(BriefRow { desc: r.key.trim().to_string(), amount: r.amount, pct: pct(r.amount), diff: (snap_to_cent(diff).abs() >= 5.0).then_some(diff), total: false, filter, outside: false });
@@ -430,6 +442,28 @@ mod build_tests {
         let (mut db, cur) = db_with(vec![payment(20261001, "Salary", 1500.0), payment(20261002, "Interest", 0.4), payment(20261005, "Water", -75.02)]);
         let view = month(&mut db, &cur, None);
         assert!(view.brief.iter().any(|r| r.desc == "Water"), "{:?}", view.brief.iter().map(|r| &r.desc).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_category_is_named_until_the_summary_runs_out_of_room() {
+        // Seven bills under 5% each used to vanish into one "Other…" line, with most of the panel empty.
+        let mut payments = vec![payment(20261001, "Salary", 10000.0), payment(20261002, "Rent", -2000.0)];
+        payments.extend((1..=7).map(|n| payment(20261002 + n, &format!("Bill {n}"), -10.0 * n as f64)));
+        let names = |payments: &[Payment]| {
+            let (mut db, cur) = db_with(payments.to_vec());
+            month(&mut db, &cur, None).brief.iter().map(|r| r.desc.clone()).collect::<Vec<_>>()
+        };
+        let few = names(&payments);
+        assert!((1..=7).all(|n| few.contains(&format!("Bill {n}"))) && !few.contains(&"Other…".into()), "{few:?}");
+        // With more categories than lines, the largest keep their names and the rest share one line.
+        payments.extend((8..=20).map(|n| payment(20261002 + n, &format!("Bill {n}"), -10.0 * n as f64)));
+        let many = names(&payments);
+        assert_eq!(many.iter().filter(|d| d.starts_with("Bill") || ["Salary", "Rent", "Other…"].contains(&d.as_str())).count(), BRIEF_ROWS, "{many:?}");
+        assert!(many.contains(&"Bill 20".into()) && !many.contains(&"Bill 1".into()) && many.contains(&"Other…".into()), "{many:?}");
+        let (mut db, cur) = db_with(payments);
+        let view = month(&mut db, &cur, None);
+        let listed: f64 = view.brief.iter().filter(|r| !r.total).map(|r| r.amount).sum();
+        assert!((listed - view.brief.last().unwrap().amount).abs() < 0.005, "the lines add up to disposable income");
     }
 
     #[test]

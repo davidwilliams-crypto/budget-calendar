@@ -358,7 +358,7 @@ pub fn show(ui: &mut Ui, view: &MonthView, t: &Tokens, sunday_first: bool, today
             p.rect_stroke(rect, cr, Stroke::new(1.0_f32, tint(fill, t.today, 0.85)), StrokeKind::Inside);
             p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)), 0, t.today);
         }
-        if let Some(f) = cell_filter(ui, &p.with_clip_rect(rect), cell, rect, t, fill, today, decimals, &resp, changed[i], filtered) { clicked = Some(f); }
+        if let Some(f) = cell_filter(ui, &p.with_clip_rect(rect), cell, rect, cr, t, fill, today, decimals, &resp, changed[i], filtered) { clicked = Some(f); }
     }
     if ui.ctx().data(|d| d.get_temp::<Vec<i32>>(grace_id)).unwrap_or_default() != grace { ui.ctx().request_repaint(); }
     p.hline(layout.inner.x_range(), layout.grid.min.y - 0.5, hair);
@@ -399,7 +399,7 @@ fn balance_changes(cells: impl Iterator<Item = (bool, Option<f64>)>) -> Vec<bool
 
 // Same parameter set as the sibling cell painters; a context struct would be used by this one only.
 #[allow(clippy::too_many_arguments)]
-fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, t: &Tokens, fill: Color32, today: i32, decimals: bool, resp: &egui::Response, changed: bool, filtered: bool) -> Option<Action> {
+fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, corner: CornerRadius, t: &Tokens, fill: Color32, today: i32, decimals: bool, resp: &egui::Response, changed: bool, filtered: bool) -> Option<Action> {
     let mut clicked = None;
     let layout = CellLayout::new(rect, cell.rows.len());
     let hp = p.with_clip_rect(layout.header);
@@ -493,7 +493,7 @@ fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, t: &Tokens
         // minimum) get a labelled, fully tinted strip so they become the accents of the grid.
         let (strip_bg, strip_fg) = strip_colors(t, b.kind, changed);
         let label = match b.kind { BalKind::Max => Some("Max"), BalKind::Min => Some("Min"), BalKind::Low => Some("Low"), BalKind::Normal => None };
-        fp.rect_filled(sr, 0, strip_bg);
+        fp.rect_filled(sr, corner, strip_bg);
         fp.hline((sr.min.x + 4.0)..=(sr.max.x - 4.0), sr.min.y, Stroke::new(1.0_f32, tint(t.surface, t.border, 0.7)));
         let cy = sr.center().y;
         let fg = strip_figure_color(t, strip_bg, strip_fg, is_negative(balance_display(b.value, decimals), decimals));
@@ -864,6 +864,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nothing_paints_square_over_the_rounded_bottom_corners() {
+        // The balance strips of the last week used to fill the corners the card rounds off.
+        let (ctx, t) = context();
+        let view = fixture(5, 1);
+        frame(&ctx, &t, &view, Vec2::new(900.0, 700.0), vec![]);
+        let (output, _) = frame(&ctx, &t, &view, Vec2::new(900.0, 700.0), vec![]);
+        let filled: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => Some(r), _ => None }).collect();
+        let bottom = filled.iter().map(|r| r.rect.max.y).fold(f32::MIN, f32::max);
+        let (left, right) = filled.iter().fold((f32::MAX, f32::MIN), |(l, r), s| (l.min(s.rect.min.x), r.max(s.rect.max.x)));
+        // The grid sits a pixel or so inside the card's border.
+        let touching: Vec<_> = filled.iter().filter(|r| bottom - r.rect.max.y < 3.0 && r.rect.width() < 800.0).collect();
+        let at_left: Vec<_> = touching.iter().filter(|r| r.rect.min.x - left < 3.0).collect();
+        let at_right: Vec<_> = touching.iter().filter(|r| right - r.rect.max.x < 3.0).collect();
+        assert!(at_left.len() >= 2 && at_right.len() >= 2, "a day and its balance strip in each corner: {touching:?}");
+        assert!(at_left.iter().all(|r| r.corner_radius.sw == theme::RADIUS), "{at_left:?}");
+        assert!(at_right.iter().all(|r| r.corner_radius.se == theme::RADIUS), "{at_right:?}");
     }
 
     #[test]

@@ -1,4 +1,12 @@
-import { api as request, checkedAccount, checkedBudgets, ApiError, OfflineError, isOffline } from './api.mjs';
+import {
+  api as request,
+  checkedAccount,
+  checkedBudgets,
+  ApiError,
+  OfflineError,
+  isOffline,
+  isUnavailable
+} from './api.mjs';
 import { makeBackup, readBackup } from './backup.mjs';
 import {
   bindEditorScope,
@@ -37,6 +45,8 @@ let db,
   syncError = '',
   syncBusy = null,
   syncAsked = false,
+  syncFailures = 0,
+  syncRetryAt = 0,
   selectedDate,
   history = [],
   members = [],
@@ -59,10 +69,24 @@ const esc = (value) =>
     /[&<>"']/g,
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]
   );
-const currency = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'CAD' });
+// The narrow symbol shows "$", as Windows does, where a phone set to English (US) would show "CA$" on every figure.
+const currency = new Intl.NumberFormat(undefined, {
+  style: 'currency',
+  currency: 'CAD',
+  currencyDisplay: 'narrowSymbol'
+});
 const money = (value) => currency.format(value ?? 0);
-const dateLabel = (n, opts = { month: 'short', day: 'numeric' }) =>
-  new Intl.DateTimeFormat(undefined, opts).format(new Date(`${dateInput(n)}T12:00:00`));
+// Formatters are built once and reused: a calendar page used to build one for every day.
+const dateFormats = new Map();
+const dateLabel = (n, opts = { month: 'short', day: 'numeric' }) => {
+  const id = JSON.stringify(opts);
+  let format = dateFormats.get(id);
+  if (!format) {
+    format = new Intl.DateTimeFormat(undefined, opts);
+    dateFormats.set(id, format);
+  }
+  return format.format(new Date(`${dateInput(n)}T12:00:00`));
+};
 const today = () =>
   householdToday(state?.value.working.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone);
 const activeContext = (epoch, accountId) => epoch === contextEpoch && user?.id === accountId;
@@ -237,8 +261,21 @@ function modal(title, content, submit) {
 function footer(label = 'Save on this device') {
   return `<p class="form-error" role="alert"></p><div class="form-footer"><button type="submit" class="primary wide">${label}</button></div>`;
 }
+// A forecast sends the whole budget through the engine. Results are kept per budget contents (a new object after
+// every change), so tapping another day or drawing the same page again does not calculate the same month twice.
+const forecasts = new WeakMap();
 function forecast(from = today(), to = offsetDate(from, 30)) {
-  return engine({ action: 'forecast', snapshot: state.value.working, today: today(), from, to });
+  const working = state.value.working,
+    now = today(),
+    id = `${now}:${from}:${to}`;
+  let known = forecasts.get(working);
+  if (!known) {
+    known = new Map();
+    forecasts.set(working, known);
+  }
+  if (!known.has(id))
+    known.set(id, engine({ action: 'forecast', snapshot: working, today: now, from, to }));
+  return known.get(id);
 }
 function statusMarkup() {
   const v = state?.value,
@@ -335,7 +372,7 @@ function authView() {
     )
     .join(
       ''
-    )}</div><form id="auth-form">${authMode === 'setup' ? '<label>Server setup token<input name="setupToken" required autocomplete="off" type="password"><small>Supplied by the person hosting your private service.</small></label>' : ''}${authMode === 'join' ? '<label>Invitation code<input name="code" required autocomplete="off"><small>Use the private code shared by your household owner.</small></label>' : ''}<label>Username<input name="username" required autocomplete="username" maxlength="128" placeholder="you@example.com"></label><label>Password<input name="password" type="password" required minlength="12" maxlength="256" autocomplete="${authMode === 'login' ? 'current-password' : 'new-password'}"><small>At least 12 characters.</small></label><p class="form-error" role="alert">${esc(authError)}</p><button class="primary wide" type="submit">${authMode === 'login' ? 'Sign in' : authMode === 'join' ? 'Create account & join' : 'Create owner account'} <span aria-hidden="true">→</span></button></form><p class="help">${authMode === 'join' ? 'Already have an account? Sign in, then accept the invitation in Settings.' : 'Each household member uses their own account.'} Budget contents are encrypted on your device. Unlock new devices with your household passcode.</p></main>`;
+    )}</div><form id="auth-form">${authMode === 'setup' ? '<label>Server setup token<input name="setupToken" required autocomplete="off" type="password"><small>Supplied by the person hosting your private service.</small></label>' : ''}${authMode === 'join' ? '<label>Invitation code<input name="code" required autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"><small>Use the private code shared by your household owner.</small></label>' : ''}<label>Username<input name="username" required autocomplete="username" maxlength="128" placeholder="you@example.com" autocapitalize="none" autocorrect="off" spellcheck="false"></label><label>Password<input name="password" type="password" required minlength="12" maxlength="256" autocomplete="${authMode === 'login' ? 'current-password' : 'new-password'}">${authMode === 'login' ? '' : '<small>At least 12 characters.</small>'}</label><p class="form-error" role="alert">${esc(authError)}</p><button class="primary wide" type="submit">${authMode === 'login' ? 'Sign in' : authMode === 'join' ? 'Create account & join' : 'Create owner account'} <span aria-hidden="true">→</span></button></form><p class="help">${authMode === 'join' ? 'Already have an account? Sign in, then accept the invitation in Settings.' : 'Each household member uses their own account.'} Budget contents are encrypted on your device. Unlock new devices with your household passcode.</p></main>`;
   const form = document.querySelector('#auth-form');
   form.onsubmit = signIn;
   form.setAttribute('aria-label', root.querySelector('[role=tab][aria-selected=true]').textContent);
@@ -501,7 +538,8 @@ function todayView() {
  <p class="help">Forecasts use your budget entries and household time zone (${esc(state.value.working.timeZone)}). Check your bank for your actual balance.</p>`;
 }
 function calendarView() {
-  const selected = selectedDate || today(),
+  const now = today(),
+    selected = selectedDate || now,
     first = Number(String(selected).slice(0, 6) + '01');
   const start = new Date(`${dateInput(first)}T12:00:00Z`),
     end = new Date(start);
@@ -513,7 +551,7 @@ function calendarView() {
     .map((d) => {
       const active = d.transactions.some((t) => !t.disabled),
         label = dateLabel(d.date, { weekday: 'long', month: 'long', day: 'numeric' });
-      return `<button class="day ${d.date === selected ? 'selected' : ''} ${d.date === today() ? 'today' : ''}" data-action="day" data-date="${d.date}" tabindex="${d.date === selected ? 0 : -1}" ${d.date === today() ? 'aria-current="date"' : ''} aria-pressed="${d.date === selected}" aria-label="${d.date % 100} ${esc(money(d.closingBalance))} closing balance, ${esc(label)}${active ? ', entries planned' : ''}${d.adjusted ? ', balance set' : ''}">
+      return `<button class="day ${d.date === selected ? 'selected' : ''} ${d.date === now ? 'today' : ''}" data-action="day" data-date="${d.date}" tabindex="${d.date === selected ? 0 : -1}" ${d.date === now ? 'aria-current="date"' : ''} aria-pressed="${d.date === selected}" aria-label="${d.date % 100} ${esc(money(d.closingBalance))} closing balance, ${esc(label)}${active ? ', entries planned' : ''}${d.adjusted ? ', balance set' : ''}">
    <span>${d.date % 100}</span> <small>${esc(money(d.closingBalance))}</small>
    <span class="day-marks" aria-hidden="true">${active ? '<i class="dot"></i>' : ''}${d.adjusted ? '<i class="balance-mark"></i>' : ''}</span></button>`;
     })
@@ -665,8 +703,12 @@ async function loadHousehold() {
       }
     } catch (error) {
       if (!current()) return;
-      if (!(error instanceof OfflineError)) throw error;
-      if (!selection) return;
+      // A service that answers with its own failure must not hide the budget saved on this phone.
+      if (!isUnavailable(error)) throw error;
+      if (!selection) {
+        if (!(error instanceof OfflineError)) syncError = error.message;
+        return;
+      }
       const meta = await db.get(`budget:${accountId}:${selection}`);
       if (!current() || !meta) return;
       if (meta.id !== selection)
@@ -817,6 +859,7 @@ async function synchronize() {
       if (current()) lastStoredSync = time;
     }
     if (current()) lastSync = time;
+    syncFailures = syncRetryAt = 0;
   };
   const stamp = () =>
     JSON.stringify([
@@ -870,8 +913,8 @@ async function synchronize() {
     }
     if (!current() || sheet.open) return;
     // Automatic checks ask for the revision alone and download the encrypted budget only when it
-    // differs. Sync now always downloads and verifies everything. A service without this route, or a
-    // failed check, falls back to the full download.
+    // differs. Sync now always downloads and verifies everything. A service without this route (404) gets
+    // the full download; any other failure would only repeat there.
     if (!syncAsked && budget?.payload && budget.revision === localState.value.revision) {
       try {
         const polled = await api(`/budgets/${id}/revision`);
@@ -887,7 +930,7 @@ async function synchronize() {
         }
       } catch (error) {
         if (!current() || sheet.open) return;
-        if (error instanceof OfflineError || error.status === 401) throw error;
+        if (error.status !== 404) throw error;
       }
     }
     const remote = await api(`/budgets/${id}`);
@@ -924,6 +967,10 @@ async function synchronize() {
     syncError = '';
     await synced();
   } catch (error) {
+    // After a failed attempt the timer waits longer before the next one, up to a minute. An edit, Sync now,
+    // reopening the app or the connection coming back still tries at once.
+    syncFailures++;
+    syncRetryAt = Date.now() + Math.min(4000 * 2 ** syncFailures, 60000);
     if (current() && !(error instanceof OfflineError)) {
       syncError =
         error.status === 401
@@ -1051,7 +1098,7 @@ function joinBudget() {
     current = () => activeContext(epoch, accountId);
   modal(
     'Join a household',
-    `<form><label>Private invitation code<input name="code" required autocomplete="off"></label><p class="help">Ask the owner for the household passcode (or its recovery key) as well. Invitation codes grant membership; they do not decrypt your budget.</p>${footer('Accept invitation')}</form>`,
+    `<form><label>Private invitation code<input name="code" required autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></label><p class="help">Ask the owner for the household passcode (or its recovery key) as well. Invitation codes grant membership; they do not decrypt your budget.</p>${footer('Accept invitation')}</form>`,
     async (data) => {
       if (!current()) return;
       const accepted = await api('/invites/accept', { code: data.get('code').trim() });
@@ -1574,7 +1621,7 @@ function invitation() {
   const context = captureDocument();
   modal(
     'Invite a member',
-    `<form><label>Recipient username<input name="recipient" required placeholder="partner@example.com" maxlength="128"></label><p class="help">Use the exact username they will sign in with. The invite expires after 48 hours. No email is sent; share the code yourself, and share the household passcode through a private channel.</p>${footer('Create private invitation')}</form>`,
+    `<form><label>Recipient username<input name="recipient" required placeholder="partner@example.com" maxlength="128" autocapitalize="none" autocorrect="off" spellcheck="false"></label><p class="help">Use the exact username they will sign in with. The invite expires after 48 hours. No email is sent; share the code yourself, and share the household passcode through a private channel.</p>${footer('Create private invitation')}</form>`,
     async (data, form) => {
       const result = await api(`/budgets/${context.id}/invites`, { recipient: data.get('recipient').trim() });
       if (!context.current() || !sheet.open || !form.isConnected) return;
@@ -1861,6 +1908,9 @@ const actions = {
       syncAsked = true;
       refreshStatus();
       try {
+        // An automatic check may be running. Wait for it, or this tap would do nothing.
+        for (let waited = 0; syncBusy && syncBusy === state && waited < 30000; waited += 100)
+          await new Promise((resolve) => setTimeout(resolve, 100));
         await synchronize();
       } finally {
         syncAsked = false;
@@ -1982,13 +2032,14 @@ function refreshToday() {
 function tick() {
   if (document.visibilityState === 'visible') {
     refreshToday();
-    void synchronize();
+    if (Date.now() >= syncRetryAt) void synchronize();
     refreshStatus();
     showUpdate();
     checkForUpdate();
   }
 }
 window.addEventListener('online', () => {
+  syncRetryAt = 0;
   refreshToday();
   refreshStatus();
   if (user && !state && !transitioning && !sheet.open) loadHousehold().catch(fail);
@@ -1997,7 +2048,10 @@ window.addEventListener('online', () => {
 window.addEventListener('offline', () => {
   if (!root.querySelector('#auth-form')) render();
 });
-document.addEventListener('visibilitychange', tick);
+document.addEventListener('visibilitychange', () => {
+  syncRetryAt = 0;
+  tick();
+});
 sheet.addEventListener('close', () => {
   if (sheet.open) return;
   // Remove secrets, event handlers and form values when the dialog closes.
@@ -2028,9 +2082,10 @@ async function boot() {
       user = checkedAccount((await api('/me')).user);
       await db.put('last-user', user);
     } catch (e) {
-      if (e instanceof OfflineError) {
+      if (isUnavailable(e)) {
         const cached = await db.get('last-user');
         user = cached ? checkedAccount(cached) : null;
+        if (!user && !(e instanceof OfflineError)) throw e;
       } else if (e instanceof ApiError && e.status === 401) {
         user = null;
         await db.remove('last-user');

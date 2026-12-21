@@ -1,6 +1,6 @@
 export class ApiError extends Error {
   constructor(status, data) {
-    super(data?.error?.message || `Service request failed (${status}).`);
+    super(data?.error?.message || `The service answered with an error (${status}). Try again shortly.`);
     this.status = status;
     this.code = data?.error?.code;
     this.current = data?.current;
@@ -11,6 +11,10 @@ export class OfflineError extends Error {
     super('You are offline. Reconnect and try again.');
   }
 }
+// The service cannot answer right now (offline, overloaded, restarting or behind a failing proxy). Saved work still opens.
+export const isUnavailable = (error) =>
+  error instanceof OfflineError ||
+  (error instanceof ApiError && (error.status === 429 || error.status >= 500));
 // False once a request cannot reach the service, even if the phone believes it has a connection. Any reply sets it back.
 export const connection = { reachable: true };
 export const isOffline = () => navigator.onLine === false || !connection.reachable;
@@ -97,6 +101,8 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
       connection.reachable = false;
       throw new OfflineError();
     }
+    // An error page from a proxy in front of the service is not JSON; its status still says what happened.
+    if (!response.ok) throw new ApiError(response.status);
     throw Error('The service returned an unreadable response. Your pending edits remain on this device.');
   }
   if (!response.ok) throw new ApiError(response.status, data);

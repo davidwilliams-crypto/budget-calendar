@@ -6,7 +6,8 @@ Archives target/release/budget-gui.exe into local-releases/vVERSION with its bui
 a source ZIP of the release inputs, and release.json (build identity, SHA256 checksums, and the git
 commit with whether the work tree was clean). Relative paths in -ExecutablePath, -OutputDirectory and
 -BuildManifestPath are resolved against the repository root, not the current directory.
-When the repository is a git work tree, uncommitted changes to release inputs are refused.
+When the repository is a git work tree, uncommitted changes to release inputs are refused,
+and so is a branch that lacks commits already on the last fetched origin/master.
 .PARAMETER ExecutablePath
 Built executable to archive. Default: target/release/budget-gui.exe under the repository root.
 .PARAMETER OutputDirectory
@@ -253,6 +254,17 @@ function Get-SourceControlState($AllowedSources) {
         throw ('Refusing to archive: release inputs have uncommitted changes, including ignored, untracked or ' +
             'unusually named files that git status does not list. Only committed sources can be archived, because the ' +
             'source ZIP and build identity must match a commit. Commit or remove these files, rebuild, then archive again.')
+    }
+    # A branch cut before published work drops those fixes without any sign: 0.13.0 was built without
+    # 0.11.3 to 0.11.6. The last fetched origin/master must be part of what is released.
+    $published = Invoke-Git @('rev-parse', '--verify', '--quiet', 'refs/remotes/origin/master')
+    if ($published.ExitCode -eq 0) {
+        $contained = Invoke-Git @('merge-base', '--is-ancestor', 'refs/remotes/origin/master', 'HEAD')
+        if ($contained.ExitCode -ne 0) {
+            $missing = Invoke-Git @('rev-list', '--count', 'HEAD..refs/remotes/origin/master')
+            throw ("Refusing to archive: this branch does not contain $($missing.Output) commit(s) already on origin/master, " +
+                'so the release would drop published fixes. Merge origin/master, test, rebuild, then archive again.')
+        }
     }
     return @{ Commit = [string]$head.Output[0]; Clean = ($changed.Count -eq 0) }
 }

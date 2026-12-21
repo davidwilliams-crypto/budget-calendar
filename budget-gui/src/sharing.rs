@@ -9,6 +9,8 @@ use zeroize::{Zeroize, Zeroizing};
 mod panel;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// The longest wait between sync attempts while the service keeps failing.
+const POLL_INTERVAL_MAX: Duration = Duration::from_secs(40);
 /// Discarded copies kept per household. The oldest goes first, which also bounds their size.
 const DISCARDED_KEPT: usize = 5;
 
@@ -51,6 +53,9 @@ pub(crate) struct SharedUi {
     creating: bool,
     job: Option<Receiver<Event>>,
     last_poll: Instant,
+    /// Sync attempts that failed in a row. Each one doubles the wait before the next, so a laptop
+    /// that is offline or signed out does not retry (and re-upload a queued change) every five seconds.
+    failures: u32,
     deferred: Option<Remote>,
     staged: Option<SharedDocument>,
     preview: Option<panel::ConflictPreview>,
@@ -246,6 +251,7 @@ impl Default for SharedUi {
             creating: false,
             job: None,
             last_poll: Instant::now(),
+            failures: 0,
             deferred: None,
             staged: None,
             preview: None,
@@ -382,6 +388,7 @@ impl SharedUi {
         self.unlock_use_key = false;
         self.document = None;
         self.job = None;
+        self.failures = 0;
         self.deferred = None;
         self.staged = None;
         self.preview = None;
@@ -432,8 +439,11 @@ impl SharedUi {
         self.ensure_cache_lock()?;
         let id = uuid::Uuid::parse_str(&document.working.id).map_err(|_| "Invalid shared budget identity.")?;
         let sibling = self.cache.with_file_name(format!("shared-{id}.enc"));
-        client::save_device(&sibling, document)?;
-        client::save_device(&self.cache, document)
+        client::save_device_copies(&[&sibling, &self.cache], document)
+    }
+    /// How long to wait between sync attempts: five seconds, doubled for each failure in a row.
+    fn poll_interval(&self) -> Duration {
+        (POLL_INTERVAL * 2u32.pow(self.failures.min(3))).min(POLL_INTERVAL_MAX)
     }
     fn creation_path(&self) -> PathBuf {
         self.cache.with_file_name("shared-creation.enc")
@@ -819,6 +829,7 @@ impl App {
                         self.sharing.username = connection.user.username.clone();
                         self.sharing.connection = Some(connection);
                         self.sharing.budgets = budgets;
+                        self.sharing.failures = 0;
                     }
                     Err(e) => self.sharing.error = Some(e),
                 },
@@ -850,6 +861,12 @@ impl App {
                 },
                 Event::Sync { id, operation, result } => {
                     if self.sharing.document.as_ref().is_some_and(|d| d.working.id == id) {
+                        // An answer that carries the current shared version is the service working (a
+                        // conflict to review), not a failed attempt.
+                        self.sharing.failures = match &result {
+                            Err(e) if e.current.is_none() => self.sharing.failures.saturating_add(1),
+                            _ => 0,
+                        };
                         match result {
                             Ok(remote) => {
                                 if let Some(operation) = operation {
@@ -913,6 +930,7 @@ impl App {
                 Event::Unchanged { id } => {
                     if self.sharing.document.as_ref().is_some_and(|d| d.working.id == id) {
                         self.sharing.sync_error = None;
+                        self.sharing.failures = 0;
                     }
                 }
             }
@@ -959,14 +977,22 @@ impl App {
         if current.conflict.is_some() {
             return;
         }
-        let remaining = POLL_INTERVAL.saturating_sub(self.sharing.last_poll.elapsed());
+        let remaining = self
+            .sharing
+            .poll_interval()
+            .saturating_sub(self.sharing.last_poll.elapsed());
         if !remaining.is_zero() {
             ctx.request_repaint_after(remaining);
             return;
         }
         let id = current.working.id.clone();
         let connection = current.connection.clone();
-        let known = current.revision;
+        // The newest revision this device already holds, applied or waiting for a dialog to close.
+        let known = self
+            .sharing
+            .deferred
+            .as_ref()
+            .map_or(current.revision, |remote| remote.revision.max(current.revision));
         let prepared = if let Some(first) = current.pending.first() {
             if let Some(request) = &first.request {
                 // A saved immutable request may be retried without re-encryption or another flush.
@@ -1221,6 +1247,7 @@ impl App {
             }
             Some("sync") => {
                 self.sharing.error = None;
+                self.sharing.failures = 0;
                 self.sharing.last_poll = Instant::now() - POLL_INTERVAL;
             }
             Some("export") => {
@@ -1467,6 +1494,27 @@ mod tests {
         assert!(app.sharing.sync_error.is_none());
         assert_eq!(app.sharing.error.as_deref(), Some("Check your passcode."));
         assert!(app.sharing.status(false).unwrap().contains("up to date"));
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_syncs_wait_longer_each_time_until_one_succeeds() {
+        let (mut app, dir) = setup();
+        let id = app.sharing.document.as_ref().unwrap().working.id.clone();
+        let offline = || client::ServiceError { status: 0, message: "Could not reach the sync service.".into(), current: None };
+        assert_eq!(app.sharing.poll_interval(), Duration::from_secs(5));
+        for seconds in [10, 20, 40, 40] {
+            deliver(&mut app, Event::Sync { id: id.clone(), operation: None, result: Err(offline()) });
+            assert_eq!(app.sharing.poll_interval(), Duration::from_secs(seconds));
+            assert!(app.sharing.sync_error.is_some());
+        }
+        deliver(&mut app, Event::Unchanged { id });
+        assert_eq!(app.sharing.poll_interval(), Duration::from_secs(5), "the service answered, so checks return to normal");
+        // Another household's late answer changes nothing here.
+        deliver(&mut app, Event::Sync { id: uuid::Uuid::new_v4().to_string(), operation: None, result: Err(offline()) });
+        assert_eq!(app.sharing.poll_interval(), Duration::from_secs(5));
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }

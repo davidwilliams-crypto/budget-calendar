@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {api,ApiError,OfflineError,connection,isOffline,checkedAccount,checkedBudgets} from '../public/api.mjs';
+import {api,ApiError,OfflineError,connection,isOffline,isUnavailable,checkedAccount,checkedBudgets} from '../public/api.mjs';
 import {syncStatus,syncAge,updateAllowed} from '../public/status.mjs';
 
 const now=Date.UTC(2026,9,30,12);
@@ -68,8 +68,16 @@ test('any reply from the service, even an error, means it is reachable',async()=
  await assert.rejects(api('/me'),error=>error instanceof ApiError&&error.status===500&&error.message==='Service broke');
  assert.equal(connection.reachable,true);assert.equal(isOffline(),false);
 });
-test('an unreadable reply is a real error, not offline',async()=>{
+test('an error page from a proxy keeps its status, so saved work still opens',async()=>{
  reset();respond(new Response('<html>Bad gateway</html>',{status:502}));
+ await assert.rejects(api('/me'),error=>error instanceof ApiError&&error.status===502&&isUnavailable(error)&&/\(502\)/.test(error.message));
+ assert.equal(isOffline(),false);
+ reset();respond(new Response('<html>Sign in</html>',{status:401}));
+ await assert.rejects(api('/me'),error=>error instanceof ApiError&&error.status===401&&!isUnavailable(error));
+ assert.equal(isUnavailable(new OfflineError()),true);assert.equal(isUnavailable(Error('A damaged budget')),false);
+});
+test('an unreadable reply is a real error, not offline',async()=>{
+ reset();respond(new Response('<html>Welcome</html>',{status:200}));
  await assert.rejects(api('/me'),error=>!(error instanceof OfflineError)&&/unreadable/.test(error.message));
  assert.equal(isOffline(),false);
 });

@@ -479,7 +479,8 @@ impl PaymentList {
                     ui.close();
                 }
             });
-        crate::accessible_name(ui.ctx(), &more, "More payment actions");
+        // The button shows only an icon glyph; a screen reader needs to hear which payment it belongs to.
+        crate::accessible_name(ui.ctx(), &more, &format!("More actions for {}", payment.description));
         more.on_hover_text("More payment actions");
         action
     }

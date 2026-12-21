@@ -419,6 +419,21 @@ Test-Case 'archive records a dirty tree outside the release inputs without block
     Assert-True ($manifest.git_clean -eq $false) 'A dirty tree must be recorded as not clean.'
 }
 
+Test-Case 'archive refuses a branch that lacks work already published on origin/master' {
+    $root = New-Fixture 'git behind master'
+    Initialize-TestRepository $root
+    $released = (Invoke-TestGit $root @('rev-parse', 'HEAD'))[0]
+    [void](Invoke-TestGit $root @('commit', '--allow-empty', '-m', 'published fix'))
+    $fix = (Invoke-TestGit $root @('rev-parse', 'HEAD'))[0]
+    [void](Invoke-TestGit $root @('update-ref', 'refs/remotes/origin/master', $fix))
+    [void](Invoke-TestGit $root @('reset', '--soft', $released))
+    Assert-ArchiveFails $root '1 commit\(s\) already on origin/master'
+    Assert-NoPublishedVersion $root
+    [void](Invoke-TestGit $root @('merge', '--ff-only', 'refs/remotes/origin/master'))
+    Invoke-Archive $root | Out-Null
+    Assert-True ((Read-ReleaseManifest $root).git_commit -ceq $fix) 'A branch that contains origin/master must archive.'
+}
+
 Test-Case 'archive refuses a git work tree that has no commit to name' {
     $root = New-Fixture 'git without commit'
     Remove-PlantedGitFolders $root
