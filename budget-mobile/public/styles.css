@@ -6,16 +6,65 @@
     -apple-system,
     'Segoe UI',
     sans-serif;
-  color: #173a40;
-  background: #f3f7f4;
+  color: var(--ink);
+  background: var(--page);
   font-synthesis: none;
+  /* Light, then dark below. --green is for text and lines; --fill sits behind white text in both. */
+  color-scheme: light dark;
   --ink: #173a40;
   --muted: #4b6164;
   --green: #06684f;
+  --fill: #06684f;
   --pale: #e1f2e8;
   --line: #dce6df;
+  --line-strong: #9aba9f;
   --red: #aa3035;
+  --page: #f3f7f4;
+  --surface: #fff;
+  --sheet: #f7faf7;
+  --soft: #e6eee7;
+  --veil: #ffffff99;
+  --nav: #fffffff2;
+  --control: #839794;
+  --focus: #006395;
+  --dot: #925d13;
+  --notice: #123a40;
+  --warn-bg: #fff5dc;
+  --warn-line: #eddca9;
+  --warn-ink: #6e4c18;
+  --error-bg: #fcece8;
+  --error-line: #edc9c0;
+  --error-ink: #963c33;
   --nav-height: calc(72px + env(safe-area-inset-bottom));
+}
+/* Follows the phone's own light or dark setting, as the Windows app offers a dark appearance. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #e6f0ec;
+    --muted: #a9bdb9;
+    --green: #7ad6b5;
+    --fill: #0a7458;
+    --pale: #173c34;
+    --line: #2b4144;
+    --line-strong: #5c7a74;
+    --red: #ff9f99;
+    --page: #0d181a;
+    --surface: #17272a;
+    --sheet: #132023;
+    --soft: #20343a;
+    --veil: #ffffff0d;
+    --nav: #132023f5;
+    --control: #78918d;
+    --focus: #6cc3f5;
+    --dot: #f0b45c;
+    --notice: #24505a;
+    --warn-bg: #362b12;
+    --warn-line: #6b5520;
+    --warn-ink: #f6d58d;
+    --error-bg: #3d1f1d;
+    --error-line: #7a3b36;
+    --error-ink: #ffb8b0;
+  }
 }
 * {
   box-sizing: border-box;
@@ -47,9 +96,9 @@ button:disabled[type='submit'] {
   cursor: wait;
 }
 :is(button, a, input, select, textarea, summary):focus-visible {
-  outline: 3px solid #006395;
+  outline: 3px solid var(--focus);
   outline-offset: 2px;
-  box-shadow: 0 0 0 2px #fff;
+  box-shadow: 0 0 0 2px var(--surface);
   z-index: 1;
 }
 input,
@@ -57,9 +106,9 @@ select,
 textarea {
   width: 100%;
   min-height: 48px;
-  border: 1px solid #839794;
+  border: 1px solid var(--control);
   border-radius: 12px;
-  background: white;
+  background: var(--surface);
   color: var(--ink);
   padding: 12px;
 }
@@ -126,8 +175,8 @@ input[type='checkbox'] {
   margin-bottom: 2px;
 }
 .avatar {
-  border: 1px solid #d3e4d9;
-  background: #e3eee7;
+  border: 1px solid var(--line);
+  background: var(--soft);
   border-radius: 50%;
   width: 40px;
   height: 40px;
@@ -142,7 +191,7 @@ input[type='checkbox'] {
   padding: 11px 14px;
   border: 1px solid var(--line);
   border-radius: 13px;
-  background: #fff9;
+  background: var(--veil);
   font-size: 0.77rem;
   color: var(--muted);
   margin-bottom: 23px;
@@ -162,7 +211,7 @@ input[type='checkbox'] {
   border-radius: 50%;
 }
 .status.pending strong {
-  color: #855512;
+  color: var(--warn-ink);
 }
 .status.conflict strong,
 .status.failed strong {
@@ -269,7 +318,7 @@ h3 {
   padding: 17px;
   border: 1px solid var(--line);
   border-radius: 16px;
-  background: #fff;
+  background: var(--surface);
 }
 .metric span {
   color: var(--muted);
@@ -316,7 +365,7 @@ h3 {
   align-items: center;
   gap: 12px;
   text-align: left;
-  background: white;
+  background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 15px;
   padding: 15px;
@@ -366,14 +415,14 @@ h3 {
   letter-spacing: 0.03em;
 }
 .empty {
-  border: 1px dashed #c6d7cd;
+  border: 1px dashed var(--line-strong);
   border-radius: 17px;
   text-align: center;
   padding: 28px 18px;
   color: var(--muted);
   line-height: 1.7;
   font-size: 0.85rem;
-  background: #ffffff55;
+  background: var(--veil);
 }
 .empty strong {
   display: block;
@@ -389,7 +438,7 @@ h3 {
   padding: 12px 20px;
   border: 0;
   border-radius: 13px;
-  background: var(--green);
+  background: var(--fill);
   color: white;
   font-weight: 650;
   font-size: 0.9rem;
@@ -403,7 +452,7 @@ h3 {
   padding: 11px 17px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  background: white;
+  background: var(--surface);
   color: var(--ink);
   font-weight: 600;
   font-size: 0.85rem;
@@ -420,7 +469,7 @@ h3 {
   justify-content: space-around;
   width: min(100%, 960px);
   padding: 9px 8px calc(9px + env(safe-area-inset-bottom));
-  background: #fffffff2;
+  background: var(--nav);
   border-top: 1px solid var(--line);
   z-index: 10;
   backdrop-filter: blur(18px);
@@ -458,7 +507,7 @@ h3 {
 }
 .panel {
   border: 1px solid var(--line);
-  background: white;
+  background: var(--surface);
   border-radius: 18px;
   padding: 21px;
   margin: 17px 0;
@@ -495,9 +544,9 @@ h3 {
   margin: 20px 0;
 }
 .error-box {
-  background: #fcece8;
-  color: #963c33;
-  border: 1px solid #edc9c0;
+  background: var(--error-bg);
+  color: var(--error-ink);
+  border: 1px solid var(--error-line);
   border-radius: 13px;
   padding: 15px;
   line-height: 1.6;
@@ -505,17 +554,17 @@ h3 {
   margin-bottom: 18px;
 }
 .warning-box {
-  background: #fff5dc;
-  border: 1px solid #eddca9;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-line);
   border-radius: 13px;
   padding: 16px;
   line-height: 1.65;
   font-size: 0.83rem;
   margin: 16px 0;
-  color: #85601e;
+  color: var(--warn-ink);
 }
 .warning-box h2 {
-  color: #6e4c18;
+  color: var(--warn-ink);
 }
 .auth-shell {
   max-width: 440px;
@@ -535,7 +584,7 @@ h3 {
 .tabs {
   display: flex;
   gap: 3px;
-  background: #e6eee7;
+  background: var(--soft);
   padding: 4px;
   border-radius: 12px;
   margin-bottom: 24px;
@@ -551,7 +600,7 @@ h3 {
   color: var(--muted);
 }
 .tabs button.active {
-  background: white;
+  background: var(--surface);
   color: var(--ink);
   box-shadow: 0 1px 5px #123a4010;
   font-weight: 700;
@@ -575,7 +624,7 @@ dialog {
   max-height: 92dvh;
   border: 0;
   border-radius: 25px 25px 0 0;
-  background: #f7faf7;
+  background: var(--sheet);
   color: var(--ink);
   padding: 24px;
   box-shadow: 0 -10px 60px #092f3030;
@@ -602,7 +651,7 @@ dialog::backdrop {
   height: 44px;
   border: 1px solid var(--line);
   border-radius: 50%;
-  background: white;
+  background: var(--surface);
   font-size: 1.2rem;
   color: var(--muted);
 }
@@ -646,7 +695,7 @@ dialog::backdrop {
   min-height: 55px;
   border: 1px solid transparent;
   border-radius: 10px;
-  background: #fff;
+  background: var(--surface);
   color: var(--ink);
   padding: 6px 2px;
   font-size: 0.8rem;
@@ -670,7 +719,7 @@ dialog::backdrop {
     inset 0 0 0 3px white;
 }
 .day.selected {
-  background: var(--green);
+  background: var(--fill);
   color: white;
 }
 .day.selected small {
@@ -679,7 +728,7 @@ dialog::backdrop {
 .day .dot {
   width: 5px;
   height: 5px;
-  background: #925d13;
+  background: var(--dot);
   border-radius: 50%;
   display: inline-block;
 }
@@ -718,15 +767,15 @@ pre {
   overflow-wrap: anywhere;
   max-height: 250px;
   overflow: auto;
-  background: #eaf0eb;
+  background: var(--soft);
   padding: 14px;
   border-radius: 12px;
 }
 code.key {
   display: block;
   padding: 15px;
-  background: #edf4ec;
-  border: 1px dashed #9aba9f;
+  background: var(--soft);
+  border: 1px dashed var(--line-strong);
   border-radius: 12px;
   font-size: 1rem;
   overflow-wrap: anywhere;
@@ -741,7 +790,7 @@ code.key {
   width: max-content;
   max-width: calc(100% - 35px);
   padding: 13px 18px;
-  background: #123a40;
+  background: var(--notice);
   color: white;
   border-radius: 12px;
   box-shadow: 0 6px 25px #123a4022;
@@ -1244,7 +1293,7 @@ textarea {
   font-weight: 450;
 }
 ::placeholder {
-  color: #56686b;
+  color: var(--muted);
   opacity: 1;
 }
 .check input {
@@ -1258,7 +1307,7 @@ dialog {
 dialog .sheet-top {
   padding: 14px 0;
   margin-bottom: 10px;
-  background: #f7faf7;
+  background: var(--sheet);
   border-bottom: 1px solid var(--line);
   position: sticky;
   top: 0;
@@ -1288,7 +1337,7 @@ dialog .form-error:empty,
   display: none;
 }
 dialog .form-error:not(:empty) {
-  background: #fcece8;
+  background: var(--error-bg);
   border-radius: 10px;
   padding: 12px;
 }
@@ -1360,7 +1409,7 @@ dialog .lead {
   gap: 12px;
 }
 #update-bar button {
-  color: #644604;
+  color: var(--warn-ink);
   text-decoration: underline;
 }
 @media (max-width: 420px) {
@@ -1437,7 +1486,7 @@ dialog .lead {
   }
 }
 .change-review {
-  background: white;
+  background: var(--surface);
   margin: 12px 0;
   border: 1px solid var(--line);
   border-radius: 16px;
@@ -1465,7 +1514,7 @@ dialog .lead {
   font-size: 0.9rem;
 }
 .change-review li b {
-  color: #844009;
+  color: var(--warn-ink);
   font-size: 0.8rem;
 }
 .change-review summary {
