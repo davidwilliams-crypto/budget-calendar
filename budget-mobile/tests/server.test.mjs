@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createHook } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
+import { fileURLToPath } from 'node:url';
 
 let createBudgetServer;
 try { ({ createBudgetServer } = await import('../server/server.mjs')); } catch (error) {
@@ -17,8 +17,7 @@ const setupToken = 'fixture-only-setup-token-123456789';
 const password = 'fixture password 123456';
 const ownerName = 'owner@example.invalid';
 const payload = { ciphertext: 'generated-fixture', iv: 'fixture' };
-// Anchored to the repository, like every other test here, so the working directory does not decide where
-// fixtures land: `npm test --prefix budget-mobile` used to leave them in budget-mobile/target, which Git does not ignore.
+// Anchored to the repository: `npm test --prefix budget-mobile` runs in budget-mobile, whose target folder Git does not ignore.
 const fixtures = resolve(fileURLToPath(new URL('../../', import.meta.url)), 'target/shared-server-tests');
 
 async function fixture(t, extra = {}) {
