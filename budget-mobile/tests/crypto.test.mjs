@@ -23,6 +23,15 @@ test('tampering fails and repeated encryption uses fresh nonces',async()=>{
   await assert.rejects(openSnapshot(changed,key,'fixture',1));
   await assert.rejects(openSnapshot({...a,version:2},key,'fixture',1));
 });
+test('noncanonical base64 spellings cannot alias a key or encrypted payload',async()=>{
+ const text='BC1-'+'A'.repeat(43),key=await importRecoveryKey(text);
+ await assert.rejects(importRecoveryKey(text.slice(0,-1)+'B'),/Invalid recovery key/);
+ const payload=await sealSnapshot({id:'a'},key,'a',1);
+ assert.ok(payload.data.endsWith('='));
+ await assert.rejects(openSnapshot({...payload,data:payload.data.replace(/=+$/,'')},key,'a',1));
+ await assert.rejects(openSnapshot({...payload,iv:payload.iv+'AA=='},key,'a',1));
+});
+
 test('bad recovery input and invalid revision fail before encryption',async()=>{
   await assert.rejects(importRecoveryKey('not a recovery key'));
   const key=await importRecoveryKey(generateRecoveryKey());

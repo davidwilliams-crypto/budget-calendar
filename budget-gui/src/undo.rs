@@ -165,7 +165,7 @@ fn short(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{calendar, document, editor::TransactionScope, lifecycle_tests::fixture, App, DeleteTarget};
+    use crate::{calendar, document, editor::TransactionScope, lifecycle_tests::fixture, App, DeleteTarget, DeleteWhat};
     use crate::shared_client::{self as client, Connection, Remote, SharedDocument};
     use budget_core::sharing::{snapshot_from_db_with_operation, Snapshot as Shared};
     use budget_core::FLAG_NONE;
@@ -366,12 +366,13 @@ mod tests {
     /// Every kind of edit, applied the way the window applies it.
     #[test]
     fn each_kind_of_edit_undoes_and_redoes_exactly_and_is_named() {
-        let edits: [(&str, fn(&mut App)); 7] = [
+        type Edit = (&'static str, fn(&mut App));
+        let edits: [Edit; 7] = [
             ("add New bill", |app| { let mut p = Payment::new(20261020); p.description = "New bill".into(); p.amount = -5.0; app.apply_payment_edit(Box::new(p), None, None); }),
             ("edit Fixture payment", |app| { let i = id(app); let mut p = app.db.as_ref().unwrap().payments[0].clone(); p.amount = -44.0; app.apply_payment_edit(Box::new(p), Some(i), None); }),
             ("edit Fixture payment", |app| { let i = id(app); app.apply_transaction_edit(i, 20261027, -30.0, "", FLAG_NONE, TransactionScope::Occurrence); }),
             ("edit Fixture payment", |app| { let i = id(app); app.apply_transaction_edit(i, 20261027, -12.0, "A note", FLAG_NONE, TransactionScope::Occurrence); }),
-            ("delete Fixture payment", |app| { let target = DeleteTarget { id: id(app), date: None }; app.apply_delete(target); }),
+            ("delete Fixture payment", |app| { let target = DeleteTarget { id: id(app), what: DeleteWhat::Payment }; app.apply_delete(target); }),
             ("move Fixture payment", |app| { let i = id(app); app.calendar_action(calendar::Action::MoveTransaction { id: i, from: 20261027, to: 20261105, amount: -12.0 }); }),
             ("balance", |app| app.apply_balance_edit(20261020, Some(900.0))),
         ];
@@ -400,7 +401,7 @@ mod tests {
     fn a_deleted_payment_comes_back_with_its_calendar_and_its_number_is_never_reused() {
         let (mut app, dir) = app();
         let gone = id(&app);
-        app.apply_delete(DeleteTarget { id: gone, date: None });
+        app.apply_delete(DeleteTarget { id: gone, what: DeleteWhat::Payment });
         app.payment_list.selected = Some(gone);
         app.step_history(true);
         assert_eq!(id(&app), gone);
@@ -658,7 +659,7 @@ mod tests {
     #[ignore = "run by shared_budget_steps_in_a_private_home_folder"]
     fn isolated_a_shared_undo_is_a_new_edit_that_syncs_including_a_deleted_payment() {
         let (mut app, dir) = shared();
-        let target = DeleteTarget { id: id(&app), date: None };
+        let target = DeleteTarget { id: id(&app), what: DeleteWhat::Payment };
         app.apply_delete(target);
         assert!(app.db.as_ref().unwrap().payments.is_empty());
         assert_eq!(pending(&app), 1);

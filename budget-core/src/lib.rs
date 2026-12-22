@@ -18,6 +18,9 @@ pub mod numfmt;
 pub mod report;
 mod schedule;
 pub mod stats;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod fixtures;
 
 pub use date::{Cal, Field};
 pub use db::{BudgetDay, BudgetDb, Transaction};

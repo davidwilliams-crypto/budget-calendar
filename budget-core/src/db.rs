@@ -5,6 +5,7 @@ use crate::bgt;
 use crate::date::{Cal, Field};
 use crate::model::*;
 use crate::numfmt::snap_to_cent;
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +135,26 @@ impl BudgetDb {
     }
 
     pub fn from_loaded_with_today(l: bgt::Loaded, cal: &Cal, future_months: i32, unlimited_history: bool, today: i32) -> BudgetDb {
+        let mut db = Self::unplaced(l, today);
+        db.rebuild_db(cal, future_months, unlimited_history);
+        db
+    }
+
+    /// The file boundary must reject an unsafe expansion *before* allocating the day array
+    /// or walking long loans. An error leaves the open document and source file intact.
+    pub fn try_from_loaded_with_today(l: bgt::Loaded, cal: &Cal, future_months: i32, unlimited_history: bool, today: i32) -> Result<BudgetDb, String> {
+        let mut db = Self::unplaced(l, today);
+        for p in &db.payments {
+            if !crate::date::is_calendar_date(p.start_date)
+                || (p.end_mode() == END_MODE_DATE && !crate::date::is_calendar_date(p.end_date)) {
+                return Err("A payment has an invalid start or end date. Check the dates or open a complete backup.".into());
+            }
+        }
+        db.try_rebuild_db(cal, future_months, unlimited_history)?;
+        Ok(db)
+    }
+
+    fn unplaced(l: bgt::Loaded, today: i32) -> BudgetDb {
         let mut db = BudgetDb {
             payments: l.payments,
             adjustments: l.adjustments.unwrap_or_else(|| Payment::new(today)),
@@ -142,16 +163,14 @@ impl BudgetDb {
             today,
             ..Default::default()
         };
-        db.rebuild_db(cal, future_months, unlimited_history);
-        for i in 0..db.payments.len() {
-            while !db.is_valid_category(db.payments[i].category.as_deref(), None) {
-                let c = db.payments[i].category.get_or_insert_with(String::new);
-                c.push('-');
-            }
-        }
-        for i in 0..db.payments.len() {
-            while !db.is_valid_description(&db.payments[i].description, None) {
-                db.payments[i].description.push('-');
+        // Resolve the same legacy description/category collisions without a full
+        // scan for every entry. After this pass no description can be a category.
+        let descriptions: HashSet<_> = db.payments.iter().map(|p| p.description.clone()).collect();
+        for p in &mut db.payments {
+            if let Some(category) = &mut p.category {
+                while category == crate::stats::UNACCOUNTED || descriptions.contains(category) {
+                    category.push('-');
+                }
             }
         }
         db
@@ -160,7 +179,7 @@ impl BudgetDb {
     pub fn load(path: &Path, password: Option<&str>, cal: &Cal, future_months: i32, unlimited_history: bool) -> Result<BudgetDb, String> {
         let today = Cal::today().get();
         let l = bgt::load_file(path, today, password).map_err(|l| l.log)?;
-        let mut db = BudgetDb::from_loaded(l, cal, future_months, unlimited_history);
+        let mut db = BudgetDb::try_from_loaded_with_today(l, cal, future_months, unlimited_history, today)?;
         db.file_name = Some(path.display().to_string());
         Ok(db)
     }
@@ -211,6 +230,76 @@ impl BudgetDb {
     /// `rebuildDB(cal, futureMonths, unlimitedHistory)`.
     pub fn rebuild_db(&mut self, cal: &Cal, future_months: i32, unlimited_history: bool) {
         let (start, end) = self.window(cal, future_months, unlimited_history);
+        self.place_window(start, end);
+    }
+
+    /// Count recurrence work, not just input bytes. Fixed-count, dated and loan
+    /// schedules walk beyond the visible window. A recent balance checkpoint can
+    /// make that window tiny even when the original schedule is enormous.
+    pub(crate) fn checked_window(&self, cal: &Cal, months: i32, unlimited: bool) -> Result<(Cal, Cal), String> {
+        const TOO_LARGE: &str = "This budget needs too many calendar calculations. Check the dates, repeats and loan amounts, or choose a shorter range.";
+        let mut until = *cal;
+        until.add(Field::Month, months);
+        let mut through = Cal::from_int(until.year().min(crate::date::YEAR_MAX) * 10000 + 1231);
+        through.add(Field::Day, 2);
+        let mut slots = 0u64;
+        let mut scans = 0u64;
+        for p in &self.payments {
+            let start = Cal::from_int(p.start_date);
+            let options = p.opt.len() as u64;
+            let count = match p.end_mode() {
+                END_MODE_DATE | END_MODE_INDEFINITE => {
+                    let last = if p.end_mode() == END_MODE_DATE { Cal::from_int(p.end_date) } else { through };
+                    let span = match p.freq_type {
+                        'd' => Cal::diff(&start, &last),
+                        'w' => Cal::diff(&start, &last) / 7,
+                        'y' => last.year() - start.year(),
+                        _ => (last.year() - start.year()) * 12 + last.month() - start.month(),
+                    };
+                    let frequency = if p.freq_type == 'W' { 1 } else { p.frequency.max(1) };
+                    (span.max(0) / frequency) as u64 + 1
+                }
+                END_MODE_LOAN_PAID => {
+                    let custom: f64 = p.opt.iter().filter(|o| !o.deleted).map(|o| o.amount).sum();
+                    let outstanding = p.loan_amount.abs() - if p.amount < 0.0 { -custom } else { custom };
+                    let payments = (outstanding.max(0.0) / p.amount.abs()).ceil();
+                    if !outstanding.is_finite() || !payments.is_finite() || payments > 4_000_000.0 {
+                        return Err(TOO_LARGE.into());
+                    }
+                    // A weekend shift can move up to three instalments onto the same date.
+                    payments as u64 + 3 * options + 1
+                }
+                _ => p.n_pays.max(1) as u64,
+            };
+            slots = slots.saturating_add(count + options);
+            if p.is_sticky() || p.is_tentative() || p.end_mode() == END_MODE_LOAN_PAID {
+                scans = scans.saturating_add(count.saturating_mul(options + p.flag.len() as u64));
+            }
+            scans = scans.saturating_add(options.saturating_mul(options));
+            if slots > 4_000_000 || scans > 128_000_000 { return Err(TOO_LARGE.into()); }
+        }
+        Ok(self.window(cal, months, unlimited))
+    }
+
+    /// An explicit jump may span the full supported calendar. Keep the tighter
+    /// history limit for files and requests that choose the range themselves.
+    pub fn navigate_to_month(&mut self, cal: &Cal, months: i32, unlimited: bool) -> Result<(), String> {
+        if !crate::date::is_calendar_date(cal.get()) { return Err("Choose a valid month between years 1000 and 9999.".into()); }
+        let (start, end) = self.checked_window(cal, months, unlimited)?;
+        self.place_window(start, end);
+        Ok(())
+    }
+
+    pub fn try_rebuild_db(&mut self, cal: &Cal, months: i32, unlimited: bool) -> Result<(), String> {
+        let (start, end) = self.checked_window(cal, months, unlimited)?;
+        if Cal::diff(&start, &end) >= 366_000 {
+            return Err("That calendar range spans more than 1,000 years. Check the earliest payment and balance dates.".into());
+        }
+        self.place_window(start, end);
+        Ok(())
+    }
+
+    pub(crate) fn place_window(&mut self, start: Cal, end: Cal) {
         self.start_date = start;
         self.end_date = end;
         self.start_year = start.year();

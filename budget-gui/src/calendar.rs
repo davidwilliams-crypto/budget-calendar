@@ -152,7 +152,10 @@ fn pill_colors(t: &Tokens, color: Color32) -> (Color32, Color32) {
 }
 
 /// The today marker's (fill, day number): the user's today colour with a readable foreground derived from it.
-fn today_pill_colors(t: &Tokens) -> (Color32, Color32) { (t.today, theme::on(t.today)) }
+/// The stock lime marker takes pure black (Framer Remix `on-highlight`); a custom colour gets derived ink.
+fn today_pill_colors(t: &Tokens) -> (Color32, Color32) {
+    (t.today, if t.today == theme::HIGHLIGHT { theme::pure_ink(t.today) } else { theme::on(t.today) })
+}
 
 /// A balance strip's (background, ink). A repeated balance recedes to faint ink; the strip of a day whose
 /// balance moved reads in full ink. The labelled strips (Max, Min, Low) carry their own pair.
@@ -202,7 +205,8 @@ fn cell_fill(t: &Tokens, cell: &CellData, hovered: bool, grace: bool, today: i32
     if !cell.in_month { t.other_month }
     else if hovered { t.surface_hover }
     else if grace { tint(t.surface, t.important, if t.dark { 0.22 } else { 0.16 }) }
-    else if cell.is_today { tint(t.surface, t.today, if t.dark { 0.12 } else { 0.07 }) }
+    // The stock lime is so bright that a 12% wash reads as olive on black: a faint wash, with the pill and top bar doing the marking.
+    else if cell.is_today { tint(t.surface, t.today, if t.today == theme::HIGHLIGHT { if t.dark { 0.05 } else { 0.10 } } else if t.dark { 0.12 } else { 0.07 }) }
     else if cell.weekend && !t.custom_cells { t.weekend }
     else if cell.date < today { t.past }
     else { t.future }
@@ -267,6 +271,8 @@ pub enum Action {
     /// Mark one occurrence paid, or clear its status, without opening the transaction dialog.
     SetFlag { id: i32, date: i32, amount: f64, flag: char },
     DeleteTransaction { id: i32, date: i32 },
+    /// Stop the payment after its transaction on `date`; earlier ones stay.
+    EndPayment { id: i32, date: i32 },
     MoveTransaction { id: i32, from: i32, to: i32, amount: f64 },
     EditBalance(i32),
     /// Bring back a deleted or moved-away occurrence (05 §1.5 item 5).
@@ -328,14 +334,14 @@ pub fn show(ui: &mut Ui, view: &MonthView, t: &Tokens, sunday_first: bool, today
         let resp = pointer_only(ui, rect, ui.id().with(("cell", cell.date)));
         if cell.in_month && !dragging {
             resp.context_menu(|ui| {
-                if ui.button("Add payment on this date").clicked() { clicked = Some(Action::Add(cell.date)); ui.close_menu(); }
-                if ui.button("View transactions").clicked() { clicked = Some(Action::Day(cell.date)); ui.close_menu(); }
+                if ui.button("Add payment on this date").clicked() { clicked = Some(Action::Add(cell.date)); ui.close(); }
+                if ui.button("View transactions").clicked() { clicked = Some(Action::Day(cell.date)); ui.close(); }
                 if !cell.restorable.is_empty() {
                     ui.separator();
                     for (id, desc) in &cell.restorable {
                         let item = ui.add_enabled(!filtered, egui::Button::new(format!("Restore '{desc}'")))
                             .on_disabled_hover_text("Clear the search filter to restore transactions.");
-                        if item.clicked() { clicked = Some(Action::Restore { id: *id, date: cell.date }); ui.close_menu(); }
+                        if item.clicked() { clicked = Some(Action::Restore { id: *id, date: cell.date }); ui.close(); }
                     }
                 }
             });
@@ -354,7 +360,7 @@ pub fn show(ui: &mut Ui, view: &MonthView, t: &Tokens, sunday_first: bool, today
             p.rect_stroke(rect, cr, Stroke::new(1.0_f32, tint(fill, t.today, 0.85)), StrokeKind::Inside);
             p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)), 0, t.today);
         }
-        if let Some(f) = cell_filter(ui, &p.with_clip_rect(rect), cell, rect, t, fill, today, decimals, &resp, changed[i], filtered) { clicked = Some(f); }
+        if let Some(f) = cell_filter(ui, &p.with_clip_rect(rect), cell, rect, cr, t, fill, today, decimals, &resp, changed[i], filtered) { clicked = Some(f); }
     }
     if ui.ctx().data(|d| d.get_temp::<Vec<i32>>(grace_id)).unwrap_or_default() != grace { ui.ctx().request_repaint(); }
     p.hline(layout.inner.x_range(), layout.grid.min.y - 0.5, hair);
@@ -395,7 +401,7 @@ fn balance_changes(cells: impl Iterator<Item = (bool, Option<f64>)>) -> Vec<bool
 
 // Same parameter set as the sibling cell painters; a context struct would be used by this one only.
 #[allow(clippy::too_many_arguments)]
-fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, t: &Tokens, fill: Color32, today: i32, decimals: bool, resp: &egui::Response, changed: bool, filtered: bool) -> Option<Action> {
+fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, corner: CornerRadius, t: &Tokens, fill: Color32, today: i32, decimals: bool, resp: &egui::Response, changed: bool, filtered: bool) -> Option<Action> {
     let mut clicked = None;
     let layout = CellLayout::new(rect, cell.rows.len());
     let hp = p.with_clip_rect(layout.header);
@@ -489,7 +495,7 @@ fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, t: &Tokens
         // minimum) get a labelled, fully tinted strip so they become the accents of the grid.
         let (strip_bg, strip_fg) = strip_colors(t, b.kind, changed);
         let label = match b.kind { BalKind::Max => Some("Max"), BalKind::Min => Some("Min"), BalKind::Low => Some("Low"), BalKind::Normal => None };
-        fp.rect_filled(sr, 0, strip_bg);
+        fp.rect_filled(sr, corner, strip_bg);
         fp.hline((sr.min.x + 4.0)..=(sr.max.x - 4.0), sr.min.y, Stroke::new(1.0_f32, tint(t.surface, t.border, 0.7)));
         let cy = sr.center().y;
         let fg = strip_figure_color(t, strip_bg, strip_fg, is_negative(balance_display(b.value, decimals), decimals));
@@ -514,14 +520,15 @@ fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, t: &Tokens
             }
         }
         fp.galley(Pos2::new(amount_left, cy - amount.size().y / 2.0), amount, fg);
-        // The strip opens a context menu (Edit balance), so it advertises that like the other click targets.
+        // A click on the strip edits the balance it shows, like a click on a payment row.
         let sresp = pointer_only(ui, sr, ui.id().with(("strip", cell.date))).on_hover_cursor(egui::CursorIcon::PointingHand);
-        sresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Closing balance {} on {}{}. Right-click to edit balance", money(b.value, true), budget_core::date::sdate(cell.date),
+        sresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Closing balance {} on {}{}. Click to edit balance", money(b.value, true), budget_core::date::sdate(cell.date),
             if b.adjusted { format!(", adjusted by {}", money(b.adjustment, true)) } else { String::new() })));
         if !egui::DragAndDrop::has_payload_of_type::<DraggedTransaction>(ui.ctx()) {
             sresp.context_menu(|ui| {
-                if ui.button("Edit balance").clicked() { clicked = Some(Action::EditBalance(cell.date)); ui.close_menu(); }
+                if ui.button("Edit balance").clicked() { clicked = Some(Action::EditBalance(cell.date)); ui.close(); }
             });
+            if sresp.clicked() { clicked = Some(Action::EditBalance(cell.date)); }
         }
         if sresp.hovered() {
             sresp.on_hover_ui(|ui| {
@@ -532,6 +539,7 @@ fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, t: &Tokens
                     ui.label(RichTextExt::muted(&format!("Before adjustment {}", money(b.value - b.adjustment, true)), ui));
                     ui.label(RichTextExt::muted(&format!("Adjustment {}", money(b.adjustment, true)), ui));
                 }
+                ui.label(RichTextExt::faint("Click to set what the bank shows.", ui));
             });
         }
     }
@@ -564,8 +572,9 @@ pub fn paid_toggle(flag: char) -> (&'static str, char) {
 /// and the coloured dot, besides the name and amount.
 fn row_name(row: &TranRow) -> String {
     let status = match row.flag { budget_core::FLAG_PAID => ", paid", budget_core::FLAG_IMPORTANT => ", important", _ => "" };
-    format!("{} {} on {}{status}{}. Click to edit; drag to move transaction",
-        row.text, row.amount, crate::names::long_date(row.date), if row.tip.note.is_some() { ", has a note" } else { "" })
+    // With its cents, which the row itself hides while "Show cents" is off.
+    format!("{} {} on {}{status}{}{}. Click to edit; drag to move transaction",
+        row.text, money(row.value, true), crate::names::long_date(row.date), if row.disabled { ", disabled" } else { "" }, if row.tip.note.is_some() { ", has a note" } else { "" })
 }
 
 fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill: Color32, decimals: bool) -> Option<Action> {
@@ -580,14 +589,15 @@ fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill:
     // A right-click during a transaction drag cancels the drag (egui ends it on any release); it must not
     // also open the menu of whatever row lies under the pointer.
     if !egui::DragAndDrop::has_payload_of_type::<DraggedTransaction>(ui.ctx()) { resp.context_menu(|ui| {
-        if ui.button("Edit transaction (this date)").clicked() { action = Some(Action::EditTransaction { id:row.payment_id, date:row.date, amount:row.value }); ui.close_menu(); }
+        if ui.button("Edit transaction (this date)").clicked() { action = Some(Action::EditTransaction { id:row.payment_id, date:row.date, amount:row.value }); ui.close(); }
         let (label, flag) = paid_toggle(row.flag);
-        if ui.button(label).clicked() { action = Some(Action::SetFlag { id:row.payment_id, date:row.date, amount:row.value, flag }); ui.close_menu(); }
-        if ui.button("Edit whole payment").clicked() { action = Some(Action::EditPaymentFrom { id:row.payment_id, date:row.date }); ui.close_menu(); }
-        if ui.button("Filter this payment").clicked() { action = Some(Action::Filter(row.filter.clone())); ui.close_menu(); }
+        if ui.button(label).clicked() { action = Some(Action::SetFlag { id:row.payment_id, date:row.date, amount:row.value, flag }); ui.close(); }
+        if ui.button("Edit whole payment").clicked() { action = Some(Action::EditPaymentFrom { id:row.payment_id, date:row.date }); ui.close(); }
+        if ui.button("Filter this payment").clicked() { action = Some(Action::Filter(row.filter.clone())); ui.close(); }
         ui.separator();
-        if ui.button("Delete transaction (this date)").clicked() { action = Some(Action::DeleteTransaction { id:row.payment_id, date:row.date }); ui.close_menu(); }
-        if ui.button("Delete whole payment").clicked() { action = Some(Action::DeletePayment(row.payment_id)); ui.close_menu(); }
+        if ui.button("End payment after this date…").clicked() { action = Some(Action::EndPayment { id:row.payment_id, date:row.date }); ui.close(); }
+        if ui.button("Delete transaction (this date)").clicked() { action = Some(Action::DeleteTransaction { id:row.payment_id, date:row.date }); ui.close(); }
+        if ui.button("Delete whole payment").clicked() { action = Some(Action::DeletePayment(row.payment_id)); ui.close(); }
     }); }
     let hovered = resp.hovered();
     let focused = resp.has_focus();
@@ -644,7 +654,7 @@ fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill:
     amount_font.size = 13.0;
     let amount_w = amount_width(p.layout_no_wrap(row.amount.clone(), amount_font.clone(), amount_col).size().x, text_width);
     let amount_rect = Rect::from_min_max(Pos2::new(right - amount_w, rr.min.y), Pos2::new(right, rr.max.y));
-    let name_rect = Rect::from_min_max(Pos2::new(x0, rr.min.y), Pos2::new((amount_rect.min.x - 5.0).max(x0), rr.max.y));
+    let name_rect = Rect::from_min_max(Pos2::new(x0, rr.min.y), Pos2::new((amount_rect.min.x - 4.0).max(x0), rr.max.y));
     let name_font = egui::TextStyle::Body.resolve(ui.style());
     truncated_line(&p.with_clip_rect(name_rect), Pos2::new(x0, name_y), &row.text, name_font,
         text_col, name_rect.width(), Some(rr.height()));
@@ -661,7 +671,7 @@ fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill:
         // and egui hides a widget from hit-testing when a widget on a higher layer fully contains it:
         // the row would lose its hover and its clicks while its own card is showing.
         let pointer = ui.ctx().pointer_latest_pos().unwrap_or(rr.left_bottom());
-        let screen = ui.ctx().screen_rect();
+        let screen = ui.ctx().content_rect();
         let (left_of, above) = (pointer.x + 12.0 + CARD_ROOM.x > screen.right(), pointer.y + 12.0 + CARD_ROOM.y > screen.bottom());
         let pivot = match (left_of, above) {
             (false, false) => Align2::LEFT_TOP, (true, false) => Align2::RIGHT_TOP,
@@ -699,9 +709,10 @@ fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill:
                     let line = |ui: &mut Ui, k: &str, v: egui::RichText| {
                         ui.horizontal(|ui| { ui.label(RichTextExt::muted(k, ui)); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(v)); });
                     };
-                    line(ui, "Amount", egui::RichText::new(money(tip.amount, decimals)).strong().color(theme::legible(amount_col, ui.visuals().window_fill)));
-                    if (tip.planned - tip.amount).abs() >= 0.005 { line(ui, "Planned", egui::RichText::new(money(tip.planned, decimals))); }
-                    line(ui, "Balance after", egui::RichText::new(money(balance_display(tip.balance_after, decimals), decimals)));
+                    // The card is where the exact figures are: it shows cents also while the calendar rounds.
+                    line(ui, "Amount", egui::RichText::new(money(tip.amount, true)).strong().color(theme::legible(amount_col, ui.visuals().window_fill)));
+                    if (tip.planned - tip.amount).abs() >= 0.005 { line(ui, "Planned", egui::RichText::new(money(tip.planned, true))); }
+                    line(ui, "Balance after", egui::RichText::new(money(tip.balance_after, true)));
                     if let (Some(first), Some(last)) = (row.valid_days.first(), row.valid_days.last()) {
                         line(ui, "Can be paid", egui::RichText::new(format!("{} to {}", budget_core::date::sdate(*first), budget_core::date::sdate(*last))));
                     }
@@ -731,7 +742,7 @@ fn draw_drag_preview(ui: &Ui, payload: &DraggedTransaction, view: &MonthView, t:
         .or_else(|| view.cells.iter().flat_map(|c| &c.rows).find(|r| r.payment_id == payload.id && r.date == payload.date).map(|r| r.text.clone()))
         .unwrap_or_else(|| "Move transaction".into());
     let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("calendar-transaction-drag")));
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let size = Vec2::new(230.0_f32.min(screen.width()), 53.0_f32.min(screen.height()));
     let min = (pointer + Vec2::new(14.0, 16.0)).min(screen.max - size).max(screen.min);
     let rect = Rect::from_min_size(min, size);
@@ -804,7 +815,7 @@ mod tests {
                 balance: Some(Balance { text: format!("B{}", date.get()), value: 1000.0, kind: BalKind::Normal, adjusted: false, adjustment: 0.0 }),
             }
         }).collect();
-        MonthView { key: Default::default(), cells, shown: payments * weeks * 7, shown_sum: 0.0,
+        MonthView { key: Default::default(), cells, shown: payments * weeks * 7, shown_sum: 0.0, elsewhere: None,
             total: payments * weeks * 7, brief: Vec::new(), below_min: false, shares_of_expenses: false, filtered: false,
             quick: QuickStats { opening: 0.0, closing: 0.0, min: 0.0, max: 0.0, avg: 0.0, income: 0.0, expenses: 0.0, corrections: 0.0, starting_balance: 0.0 } }
     }
@@ -860,6 +871,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nothing_paints_square_over_the_rounded_bottom_corners() {
+        // The balance strips of the last week used to fill the corners the card rounds off.
+        let (ctx, t) = context();
+        let view = fixture(5, 1);
+        frame(&ctx, &t, &view, Vec2::new(900.0, 700.0), vec![]);
+        let (output, _) = frame(&ctx, &t, &view, Vec2::new(900.0, 700.0), vec![]);
+        let filled: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => Some(r), _ => None }).collect();
+        let bottom = filled.iter().map(|r| r.rect.max.y).fold(f32::MIN, f32::max);
+        let (left, right) = filled.iter().fold((f32::MAX, f32::MIN), |(l, r), s| (l.min(s.rect.min.x), r.max(s.rect.max.x)));
+        // The grid sits a pixel or so inside the card's border.
+        let touching: Vec<_> = filled.iter().filter(|r| bottom - r.rect.max.y < 3.0 && r.rect.width() < 800.0).collect();
+        let at_left: Vec<_> = touching.iter().filter(|r| r.rect.min.x - left < 3.0).collect();
+        let at_right: Vec<_> = touching.iter().filter(|r| right - r.rect.max.x < 3.0).collect();
+        assert!(at_left.len() >= 2 && at_right.len() >= 2, "a day and its balance strip in each corner: {touching:?}");
+        assert!(at_left.iter().all(|r| r.corner_radius.sw == theme::RADIUS), "{at_left:?}");
+        assert!(at_right.iter().all(|r| r.corner_radius.se == theme::RADIUS), "{at_right:?}");
     }
 
     #[test]
@@ -976,7 +1007,7 @@ mod tests {
             let (name, name_clip) = shapes.iter().find(|(s, _)| s.galley.job.text == "Payment name 0").unwrap();
             let (amount, amount_clip) = shapes.iter().find(|(s, _)| s.galley.job.text == value).unwrap();
             assert!(!amount.galley.elided, "{value} should remain complete at {width}px with space for the name");
-            assert!(name_clip.width() >= 40.0 && name_clip.max.x <= amount_clip.min.x);
+            assert!(name_clip.width() >= 40.0 && name_clip.max.x <= amount_clip.min.x, "{value} at {width}px: name {name_clip:?}, amount {amount_clip:?}");
             assert!(name.galley.job.sections[0].format.font_id.size >= 14.0);
         }
     }
@@ -1353,7 +1384,7 @@ mod tests {
         for pressed in [true, false] { frame(&ctx, &t, &view, size, vec![secondary(other, pressed)]); }
         let (output, _) = frame(&ctx, &t, &view, size, Vec::new());
         assert!(!text_shapes(&output).iter().any(|(s, _)| s.galley.job.text == "Edit transaction (this date)"));
-        assert!(!ctx.memory(|m| m.any_popup_open()));
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 
     #[test]

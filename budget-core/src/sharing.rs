@@ -290,13 +290,43 @@ pub fn snapshot_to_db(
     db.notes = snapshot.notes.clone();
     db.version = snapshot.format_version.clone();
     db.next_payment_id = snapshot.next_id;
-    let (start, end) = db.window(&Cal::from_int(view_date), months, false);
+    let (start, end) = db.checked_window(&Cal::from_int(view_date), months, false)?;
     let days = Cal::diff(&start, &end).max(0) as usize + 1;
-    if days > 366000 || days.saturating_mul(db.payments.len().max(1)) > 8000000 {
+    if !history_fits(days, db.payments.len()) {
         return Err("Budget history exceeds the shared engine calculation bound.".into());
     }
-    db.rebuild_db(&Cal::from_int(view_date), months, false);
+    db.place_window(start, end);
     Ok(db)
+}
+fn history_fits(days: usize, payments: usize) -> bool {
+    days <= 366_000 && days.saturating_mul(payments.max(1)) <= 8_000_000
+}
+fn history_days(snapshot: &Snapshot, today: i32) -> Result<usize, String> {
+    let mut db = BudgetDb::new_with_today(&Cal::from_int(today), 0, false, today);
+    db.payments = snapshot.payments.iter().map(|p| p.payment.clone()).collect();
+    db.adjustments = snapshot.adjustments.clone();
+    let (start, end) = db.checked_window(&Cal::from_int(today), 12, false)?;
+    Ok(Cal::diff(&start, &end).max(0) as usize + 1)
+}
+/// Refuses an edit whose result no device could open again, which is what a mistyped year such as 1026
+/// does. An edit that reaches further back must also leave room for years of ordinary use, since the
+/// history grows by a day every day.
+pub fn check_history(before: &Snapshot, after: &Snapshot, today: i32) -> Result<(), String> {
+    let days = history_days(after, today)?;
+    let payments = after.payments.len();
+    if history_fits(days + 366 * 50, 1) && history_fits(days + 366 * 2, payments) {
+        return Ok(());
+    }
+    let grew = days > history_days(before, today)?;
+    if grew || !history_fits(days, payments) {
+        return Err(if grew {
+            "That date is too far back for a shared budget. Check the year."
+        } else {
+            "This shared budget has too many entries for the years it covers. Move old entries to another budget first."
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn required<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
@@ -333,9 +363,11 @@ fn amount(v: &Value, key: &str) -> Result<f64, String> {
         Err("Amount exceeds +/-1,000,000,000,000.".into())
     }
 }
-fn snapshot(v: &Value) -> Result<Snapshot, String> {
-    serde_json::from_value(required(v, "snapshot")?.clone())
-        .map_err(|e| format!("Invalid snapshot: {e}"))
+/// The request's snapshot, moved out of the request instead of copied: it is nearly all of every
+/// request, and nothing reads it from the request afterwards.
+fn snapshot(v: &mut Value) -> Result<Snapshot, String> {
+    let taken = v.get_mut("snapshot").map(Value::take).ok_or("Missing snapshot.")?;
+    serde_json::from_value(taken).map_err(|e| format!("Invalid snapshot: {e}"))
 }
 fn flag(v: &Value) -> Result<char, String> {
     let s = string(v, "flag")?;
@@ -380,6 +412,8 @@ fn forecast(s: &Snapshot, today: i32, from: i32, to: i32) -> Result<Value, Strin
     let mut date = a;
     let mut days = Vec::new();
     let mut low = (from, f64::INFINITY);
+    let mut rows = 0usize;
+    let mut text_bytes = 0usize;
     let (mut money_in, mut money_out) = (0.0, 0.0);
     loop {
         let d = db
@@ -397,11 +431,27 @@ fn forecast(s: &Snapshot, today: i32, from: i32, to: i32) -> Result<Value, Strin
                 money_in = snap_to_cent(money_in + t.amount)
             }
         }
-        let transactions:Vec<Value>=d.transactions.iter().map(|t|{
-            let p=&db.payments[t.pmt];let id=stable_ids.get(&p.id).copied().unwrap();
-            json!({"id":id,"internalId":p.id,"description":p.description,"category":p.category,"amount":t.amount,"balance":t.balance,"flag":p.get_flag(date.get()).to_string(),"note":p.get_note(date.get()).unwrap_or_default(),"suffix":t.suffix.to_string(),"disabled":p.disabled})
-        }).collect();
-        days.push(json!({"date":date.get(),"openingBalance":d.opening_balance,"closingBalance":d.closing_balance,"adjusted":d.closing_balance_adjusted,"note":db.day_note(&date),"transactions":transactions}));
+        // The same description can appear on thousands of days. Bound the
+        // expanded result before repeating strings into the JSON tree in WASM.
+        let note = db.day_note(&date);
+        text_bytes += note.as_ref().map_or(0, String::len);
+        rows += d.transactions.len();
+        let mut transactions = Vec::new();
+        for t in &d.transactions {
+            let p = &db.payments[t.pmt];
+            let id = stable_ids[&p.id];
+            let line_note = p.get_note(date.get()).unwrap_or_default();
+            text_bytes = text_bytes.saturating_add(id.len() + p.description.len()
+                + p.category.as_ref().map_or(0, String::len) + line_note.len());
+            if rows > 50_000 || text_bytes > MAX_REQUEST_BYTES {
+                return Err("This forecast is too large to display. Choose a shorter date range.".into());
+            }
+            transactions.push(json!({"id":id,"internalId":p.id,"description":p.description,"category":p.category,
+                "amount":t.amount,"balance":t.balance,"flag":p.get_flag(date.get()).to_string(),
+                "note":line_note,"suffix":t.suffix.to_string(),"disabled":p.disabled}));
+        }
+        days.push(json!({"date":date.get(),"openingBalance":d.opening_balance,"closingBalance":d.closing_balance,
+            "adjusted":d.closing_balance_adjusted,"note":note,"transactions":transactions}));
         if date.get() == to {
             break;
         }
@@ -475,6 +525,7 @@ pub fn apply_command(
             )?;
         }
         "delete" => commands::delete(&mut db, record(s, c)?, optional_date(c, "date")?)?,
+        "end" => commands::end_payment(&mut db, record(s, c)?, integer(c, "date")?)?,
         "restore" => commands::restore(&mut db, record(s, c)?, integer(c, "date")?)?,
         "balance" => {
             let n = if required(c, "amount")?.is_null() {
@@ -506,11 +557,14 @@ pub fn apply_command(
         }
         _ => return Err("Unsupported command.".into()),
     }
-    snapshot_from_db_with_operation(&db, &s.id, &name, &s.time_zone, Some(s), operation_id)
+    let next = snapshot_from_db_with_operation(&db, &s.id, &name, &s.time_zone, Some(s), operation_id)?;
+    check_history(s, &next, today)?;
+    Ok(next)
 }
 
-fn dispatch(v: Value) -> Result<Value, String> {
-    match string(&v, "action")? {
+fn dispatch(mut v: Value) -> Result<Value, String> {
+    let action = string(&v, "action")?.to_string();
+    match action.as_str() {
         "new" => {
             let today = integer(&v, "today")?;
             check_date(today)?;
@@ -525,7 +579,7 @@ fn dispatch(v: Value) -> Result<Value, String> {
             .unwrap())
         }
         "validate" => {
-            validate_snapshot(&snapshot(&v)?)?;
+            validate_snapshot(&snapshot(&mut v)?)?;
             Ok(json!({"valid":true}))
         }
         "import" => {
@@ -534,6 +588,9 @@ fn dispatch(v: Value) -> Result<Value, String> {
             let text = string(&v, "text")?;
             let password = v.get("password").and_then(Value::as_str);
             let loaded = bgt::load_str(text, today, password).map_err(|e| e.log)?;
+            if loaded.missing_end_marker {
+                return Err("This file has no end marker and may be incomplete. Review it in the desktop app and save a complete copy before sharing.".into());
+            }
             if loaded.log != format!("done.\n{} entries loaded.\n", loaded.payments.len()) {
                 return Err(format!(
                     "Import needs repair before sharing: {}",
@@ -559,7 +616,7 @@ fn dispatch(v: Value) -> Result<Value, String> {
             .unwrap())
         }
         "export" => {
-            let s = snapshot(&v)?;
+            let s = snapshot(&mut v)?;
             validate_snapshot(&s)?;
             check_date(integer(&v, "today")?)?;
             let payments: Vec<_> = s.payments.iter().map(|r| r.payment.clone()).collect();
@@ -578,19 +635,14 @@ fn dispatch(v: Value) -> Result<Value, String> {
             };
             Ok(json!({"text":text}))
         }
-        "forecast" => forecast(
-            &snapshot(&v)?,
-            integer(&v, "today")?,
-            integer(&v, "from")?,
-            integer(&v, "to")?,
-        ),
-        "apply" => Ok(serde_json::to_value(apply_command(
-            &snapshot(&v)?,
-            integer(&v, "today")?,
-            required(&v, "command")?,
-            string(&v, "operationId")?,
-        )?)
-        .unwrap()),
+        "forecast" => {
+            let s = snapshot(&mut v)?;
+            forecast(&s, integer(&v, "today")?, integer(&v, "from")?, integer(&v, "to")?)
+        }
+        "apply" => {
+            let s = snapshot(&mut v)?;
+            Ok(serde_json::to_value(apply_command(&s, integer(&v, "today")?, required(&v, "command")?, string(&v, "operationId")?)?).unwrap())
+        }
         "passcode_wrap" => {
             let entropy: crate::passcode::WrapEntropy =
                 serde_json::from_value(required(&v, "entropy")?.clone())

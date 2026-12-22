@@ -4,26 +4,23 @@ import assert from 'node:assert/strict';
 import {pathToFileURL,fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {mkdir,readFile} from 'node:fs/promises';
-import {createServer} from 'node:net';
-import {createBudgetServer} from '../server/server.mjs';
+import {createBrowserService} from './browser-fixture.mjs';
 import {generateRecoveryKey,importRecoveryKey,sealSnapshot} from '../public/crypto.mjs';
 import {loadEngine,householdToday} from '../public/engine.mjs';
 const {chromium}=await import(process.env.PLAYWRIGHT_MODULE_PATH?pathToFileURL(process.env.PLAYWRIGHT_MODULE_PATH).href:'playwright');
 const repository=fileURLToPath(new URL('../../',import.meta.url)),directory=resolve(repository,`target/client-poll-${Date.now()}`);
 await mkdir(directory,{recursive:true});
 const setup='fixture-poll-not-real-token-1234567',password='fixture-poll-password-12345';
-const port=await new Promise(resolve=>{const server=createServer();server.listen(0,'127.0.0.1',()=>{const port=server.address().port;server.close(()=>resolve(port))})}),origin=`http://127.0.0.1:${port}`;
-const service=createBudgetServer({dataDir:directory,publicDir:resolve(repository,'budget-mobile/public'),publicOrigin:origin,development:true,setupToken:setup});
-await new Promise(resolve=>service.server.listen(port,'127.0.0.1',resolve));
+const service=await createBrowserService({dataDir:directory,publicDir:resolve(repository,'budget-mobile/public'),setupToken:setup},{native:true}),{origin}=service;
 let browser;
-async function request(path,body,token){const response=await fetch(origin+'/api'+path,{method:body?'POST':'GET',headers:{'X-Budget-Client':'native',...(token?{Authorization:`Bearer ${token}`}:{}),...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});const data=await response.json();assert.ok(response.ok,JSON.stringify(data));return data}
+async function request(path,body,token){const response=await fetch(service.nativeOrigin+'/api'+path,{method:body?'POST':'GET',headers:{'X-Budget-Client':'native',...(token?{Authorization:`Bearer ${token}`}:{}),...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});const data=await response.json();assert.ok(response.ok,JSON.stringify(data));return data}
 try{
  const owner=await request('/setup',{setupToken:setup,username:'poll-owner',password});
  const id=crypto.randomUUID(),recovery=generateRecoveryKey(),key=await importRecoveryKey(recovery),today=householdToday('America/Halifax');
  const wasm=await readFile(resolve(repository,'budget-mobile/public/budget_engine.wasm')),engine=await loadEngine(`data:application/wasm;base64,${wasm.toString('base64')}`);
  const first=engine({action:'new',id,name:'Poll fixture',timeZone:'America/Halifax',today});
  await request('/budgets',{id,name:'Poll fixture',payload:await sealSnapshot(first,key,id,1)},owner.token);
- browser=await chromium.launch({headless:true,...(process.env.BUDGET_CHROME?{executablePath:process.env.BUDGET_CHROME}:{})});
+ browser=await service.launch(chromium);
  const context=await browser.newContext({viewport:{width:390,height:844}}),page=await context.newPage(),errors=[];
  page.on('pageerror',error=>errors.push(error.message));
  const snapshotPath=`/api/budgets/${id}`,revisionPath=`${snapshotPath}/revision`,seen={revision:0,full:0};
@@ -31,7 +28,7 @@ try{
  page.on('request',r=>{const k=kind(r);if(k)seen[k]++});
  await page.goto(origin);await page.getByLabel('Username',{exact:true}).fill('poll-owner');await page.locator('input[name=password]').fill(password);await page.getByRole('button',{name:'Sign in',exact:false}).click();
  await page.getByRole('button',{name:'Use the recovery key instead'}).click();await page.getByLabel('Recovery key',{exact:true}).fill(recovery);await page.getByRole('button',{name:'Unlock budget',exact:true}).click();
- await page.getByRole('heading',{name:'Your day, at a glance.'}).waitFor();
+ await page.locator('.brand strong',{hasText:'Poll fixture'}).waitFor();
  assert.equal(await page.evaluate(()=>document.visibilityState),'visible');
  // One sync check: wait for whichever sync request the phone makes next to finish, while nudging the visible-tab tick
  // (the same path the 4 s interval runs). A tick that lands while a sync is still running does nothing, so keep nudging.

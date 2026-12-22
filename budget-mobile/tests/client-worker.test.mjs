@@ -43,7 +43,8 @@ test('a new build reaches the phone instead of the old file, even inside the bro
  assert.equal(second.self.skipped,undefined,'the new worker must wait for the person');
  assert.equal(await (await first.get('/app.mjs')).text(),oldCode,'the page keeps one consistent version until reload');
  await second.listeners.message({data:{type:'skip-waiting'}});assert.equal(second.self.skipped,true);
- await second.run('activate');assert.match(await (await second.get('/app.mjs')).text(),/generated bump marker/);assert.deepEqual([...world.caches.keys()],[second.name]);
+ await world.store.open('unrelated-fixture');
+ await second.run('activate');assert.match(await (await second.get('/app.mjs')).text(),/generated bump marker/);assert.deepEqual([...world.caches.keys()],[second.name,'unrelated-fixture']);
 });
 test('offline boot works from the worker cache, for the page and the engine',async()=>{
  const directory=await copy('offline'),world=browser(directory),worker=await load(directory,world);await worker.run('install');await worker.run('activate');world.down=true;
@@ -66,8 +67,8 @@ test('every deployable file is precached, or stamping refuses',async()=>{
  const listed=[...(await readFile(join(source,'sw.js'),'utf8')).matchAll(/'\.\/([^']+)'/g)].map(m=>m[1]);
  for(const name of await readdir(source))if(name!=='sw.js')assert.ok(listed.includes(name),name);
 });
-test('the worker and the page shell are revalidated; other assets may be cached',async()=>{
+test('the worker, page and modules are revalidated without intermediary transformations',async()=>{
  const directory=await copy('headers'),data=resolve(directory,'..',`client-worker-data-${randomUUID()}`);await mkdir(data,{recursive:true});
  const service=createBudgetServer({dataDir:data,publicDir:directory,publicOrigin:'http://127.0.0.1:8796',development:true,setupToken:'fixture-worker-token-not-real-123456'});await new Promise(done=>service.server.listen(0,'127.0.0.1',done));
- try{const base=`http://127.0.0.1:${service.server.address().port}`,control=async path=>(await fetch(base+path)).headers.get('cache-control');for(const path of ['/','/index.html','/sw.js'])assert.equal(await control(path),'no-cache',path);assert.match(await control('/app.mjs'),/max-age/)}finally{await service.close()}
+ try{const base=`http://127.0.0.1:${service.server.address().port}`,control=async path=>(await fetch(base+path)).headers.get('cache-control');for(const path of ['/','/index.html','/sw.js','/app.mjs','/budget_engine.wasm'])assert.equal(await control(path),'no-cache, no-transform',path)}finally{await service.close()}
 });

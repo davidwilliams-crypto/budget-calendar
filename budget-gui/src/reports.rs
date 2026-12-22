@@ -103,18 +103,40 @@ pub trait Shell {
 /// Report files written by this run. The original's temporary reports were deleted when it exited
 /// (`File.deleteOnExit`); only these exact files are, never anything else in the folder.
 #[derive(Default)]
-pub struct TempReports(std::sync::Mutex<Vec<PathBuf>>);
+pub struct TempReports(std::sync::Mutex<Vec<(PathBuf, ReportStamp)>>);
+
+/// A spreadsheet editor can save over a temporary report, or another program
+/// can replace its path. Never treat a known edit or a link as our original.
+#[derive(PartialEq, Eq)]
+struct ReportStamp {
+    created: Option<std::time::SystemTime>,
+    modified: std::time::SystemTime,
+    bytes: u64,
+}
+impl ReportStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() { return None; }
+        Some(Self { created: meta.created().ok(), modified: meta.modified().ok()?, bytes: meta.len() })
+    }
+}
 
 impl TempReports {
     const fn new() -> TempReports { TempReports(std::sync::Mutex::new(Vec::new())) }
 
-    fn track(&self, path: &Path) { self.0.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_path_buf()); }
+    fn track(&self, path: &Path) {
+        if let Some(stamp) = ReportStamp::read(path) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((path.to_path_buf(), stamp));
+        }
+    }
 
     /// Deletes the tracked files (one already gone is skipped) and forgets them. Returns how many
     /// were deleted.
     fn delete_all(&self) -> usize {
         let paths = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
-        paths.iter().filter(|path| std::fs::remove_file(path).is_ok()).count()
+        paths.iter().filter(|(path, original)| {
+            ReportStamp::read(path).as_ref() == Some(original) && std::fs::remove_file(path).is_ok()
+        }).count()
     }
 }
 
@@ -262,14 +284,14 @@ pub fn months_available(db: &BudgetDb) -> (Cal, Cal) {
 
 /// A copy of `db` holding every month from the start of its history through the requested range; the
 /// open budget and the calendar's window stay as they are.
-fn full_history(db: &BudgetDb, req: &Request) -> BudgetDb {
+fn full_history(db: &BudgetDb, req: &Request) -> Result<BudgetDb, String> {
     let other = if req.kind == ReportKind::Comparative { req.other } else { req.from };
     let other_end = shift(other, Cal::months_diff(&req.from, &req.to));
     let first = if other.ym() < req.from.ym() { other } else { req.from };
     let last = if other_end.ym() > req.to.ym() { other_end } else { req.to };
     let mut copy = db.clone();
-    copy.rebuild_db(&first, Cal::months_diff(&first, &last) + 1, true);
-    copy
+    copy.try_rebuild_db(&first, Cal::months_diff(&first, &last) + 1, true)?;
+    Ok(copy)
 }
 
 /// The original's range rules (06 §3.5, §6, §7, §11), with a reason a person can act on.
@@ -375,7 +397,7 @@ fn calendar_options(cfg: &BudgetConfig) -> CalendarOptions {
 /// the To month. The original's Monthly Detailed / Excel reports left the To month out unless it
 /// equalled From (06 §8); here the generator is given the month after To, so they include it too.
 pub fn generate(db: &BudgetDb, cfg: &BudgetConfig, req: &Request) -> Result<String, String> {
-    let db = &mut full_history(db, req);
+    let db = &mut full_history(db, req)?;
     let images = |path: &str| report_image(path, cfg);
     let n = Cal::months_diff(&req.from, &req.to) + 1;
     let stats = |db: &mut BudgetDb, start: &Cal| calc_statistics(db, start, n, true, None);
@@ -405,13 +427,17 @@ pub fn generate(db: &BudgetDb, cfg: &BudgetConfig, req: &Request) -> Result<Stri
 /// `File.createTempFile("bgt-report-", ".html")`: a new, uniquely named file in `dir`.
 fn write_report(dir: &Path, html: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     loop {
-        let path = dir.join(format!("bgt-report-{}{}{}.html", std::process::id(), stamp, NEXT.fetch_add(1, Ordering::Relaxed)));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        let path = dir.join(format!("bgt-report-{}.html", uuid::Uuid::new_v4()));
+        match options.open(&path) {
             Ok(mut file) => {
                 if let Err(e) = file.write_all(html.as_bytes()).and_then(|()| file.flush()) {
                     drop(file);
@@ -470,11 +496,11 @@ pub fn menu(ui: &mut egui::Ui, t: &Tokens, db: Option<&mut BudgetDb>, cur: &Cal,
 fn menu_with(ui: &mut egui::Ui, t: &Tokens, db: Option<&mut BudgetDb>, cur: &Cal, cfg: &BudgetConfig, shell: &dyn Shell) -> Option<Result<String, String>> {
     // Some(None) = Print this month, Some(Some(kind)) = a report that asks for its months.
     let mut chosen: Option<Option<ReportKind>> = None;
-    let button = ui.add_enabled_ui(db.is_some(), |ui| ui.menu_button("Reports", |ui| {
+    let button = ui.add_enabled_ui(db.is_some(), |ui| crate::theme::menu(ui, "Reports", |ui| {
         ui.set_min_width(240.0);
         if ui.button(PRINT_THIS_MONTH).on_hover_text("A printable calendar of the month on screen").clicked() {
             chosen = Some(None);
-            ui.close_menu();
+            ui.close();
         }
         let spreadsheet = shell.spreadsheet_available();
         for (group, kinds) in GROUPS {
@@ -490,11 +516,11 @@ fn menu_with(ui: &mut egui::Ui, t: &Tokens, db: Option<&mut BudgetDb>, cur: &Cal
                     // must not read that Enter as "create the report". The dialog opens and waits.
                     ui.input_mut(|i| { i.consume_key(egui::Modifiers::NONE, egui::Key::Enter); });
                     if let Some(focused) = ui.ctx().memory(|m| m.focused()) { ui.ctx().memory_mut(|m| m.surrender_focus(focused)); }
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         }
-    })).inner.response;
+    })).inner;
     button.on_disabled_hover_text(NO_BUDGET);
     let db = db?;
     match chosen? {
@@ -570,7 +596,7 @@ impl Draft {
         let mut action = DraftAction::None;
         let before = (self.from, self.to, self.other);
         egui::Modal::new(egui::Id::new("report_range")).frame(t.card().inner_margin(24)).show(ctx, |ui| {
-            ui.set_width(460.0_f32.min((ctx.screen_rect().width() - 96.0).max(260.0)));
+            ui.set_width(460.0_f32.min((ctx.content_rect().width() - 96.0).max(260.0)));
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
             ui.heading(self.kind.title());
             ui.horizontal_wrapped(|ui| {
@@ -582,7 +608,7 @@ impl Draft {
             // The fields scroll in compact windows; the error and the footer stay pinned.
             let reserved = if self.error.is_some() { 325.0 } else { 232.0 };
             egui::ScrollArea::vertical().id_salt("report_range_scroll")
-                .max_height((ctx.screen_rect().height() - reserved).max(140.0))
+                .max_height((ctx.content_rect().height() - reserved).max(140.0))
                 .show(ui, |ui| self.fields(ui, t));
             if let Some(error) = &self.error { form_error(ui, error, t); }
             ui.add_space(4.0);
@@ -594,7 +620,7 @@ impl Draft {
         if (self.from, self.to, self.other) != before { self.error = None; }
         // Enter creates the report, as Enter applies the other dialogs, unless a control has keyboard
         // focus: then Enter is that control's (a range shortcut, a month chooser or a button).
-        let control_focused = ctx.memory(|m| m.focused().is_some() || m.any_popup_open());
+        let control_focused = ctx.memory(|m| m.focused().is_some()) || egui::Popup::is_any_open(ctx);
         if action == DraftAction::None && !control_focused && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             action = DraftAction::Create;
         }
@@ -662,7 +688,7 @@ fn month_field(ui: &mut egui::Ui, t: &Tokens, label: &str, id: &str, value: &mut
                 for (m, name) in MONTHS_LONG.iter().enumerate() {
                     let c = Cal::ymd(value.year(), m as i32, 1);
                     let available = (min.ym()..=max.ym()).contains(&c.ym());
-                    if ui.add_enabled(available, egui::SelectableLabel::new(m as i32 == value.month(), *name)).clicked() { *value = c; }
+                    if ui.add_enabled(available, egui::Button::selectable(m as i32 == value.month(), *name)).clicked() { *value = c; }
                 }
             }).response.labelled_by(label);
             egui::ComboBox::from_id_salt((id, "year")).width(width - month_w - 6.0).selected_text(value.year().to_string()).show_ui(ui, |ui| {
@@ -795,12 +821,12 @@ mod tests {
             (req(ReportKind::MonthlyExcel, 20260601, 20260701, 0), "vnd.ms-excel.numberformat"),
             (req(ReportKind::UnpaidPaid, 20260601, 20260601, 0), "*** UNPAID ***"),
         ];
-        let mut db = fixture();
+        let db = fixture();
         let (min, max) = months_available(&db);
         assert_eq!((min.get(), max.get()), (20260401, 20271201));
         for (request, marker) in cases {
             assert_eq!(validate(&request, min, max), Ok(()), "{request:?}");
-            let done = run(&mut db, &cfg, &request, &shell).unwrap_or_else(|e| panic!("{:?}: {e}", request.kind));
+            let done = run(&db, &cfg, &request, &shell).unwrap_or_else(|e| panic!("{:?}: {e}", request.kind));
             assert!(done.contains(request.kind.title()), "{done}");
             let (path, viewer) = shell.opened.borrow().last().cloned().unwrap();
             assert_eq!(viewer, request.kind.viewer());
@@ -873,10 +899,10 @@ mod tests {
     #[test]
     fn report_pictures_are_embedded_so_the_temp_file_stands_alone() {
         let cfg = BudgetConfig::default();
-        let mut db = fixture();
-        let stats = generate(&mut db, &cfg, &req(ReportKind::Print, 20260601, 20260601, 0)).unwrap();
+        let db = fixture();
+        let stats = generate(&db, &cfg, &req(ReportKind::Print, 20260601, 20260601, 0)).unwrap();
         assert!(stats.contains("<img src=\"data:;base64") && !stats.contains("file://icons"), "{stats}");
-        let detailed = generate(&mut db, &cfg, &req(ReportKind::MonthlyDetailed, 20260601, 20260601, 0)).unwrap();
+        let detailed = generate(&db, &cfg, &req(ReportKind::MonthlyDetailed, 20260601, 20260601, 0)).unwrap();
         assert!(detailed.contains("Check the bank") && detailed.contains(&report::unicodish(note_icon())), "the day note keeps its icon");
         assert!(!detailed.contains("file://"), "payment pictures must not point at a missing folder");
         // The bars take the graph colours of .budgetrc.
@@ -887,8 +913,8 @@ mod tests {
     fn print_this_month_prints_the_month_on_screen_in_the_browser() {
         let cfg = BudgetConfig::default();
         let shell = shell(false);
-        let mut db = fixture();
-        let done = print_this_month(&mut db, &cfg, &month(20260715), &shell).unwrap();
+        let db = fixture();
+        let done = print_this_month(&db, &cfg, &month(20260715), &shell).unwrap();
         assert!(done.contains(PRINT_THIS_MONTH) && done.contains("browser"), "{done}");
         let (path, viewer) = shell.opened.borrow()[0].clone();
         assert_eq!(viewer, Viewer::Browser);
@@ -930,11 +956,11 @@ mod tests {
         assert_eq!(covers(&req(ReportKind::Print, 20260701, 20260601, 0)), None);
         // Unlike the original, the Monthly Detailed and Excel reports include the To month, and a
         // one-month range still produces exactly that month.
-        let mut db = fixture();
+        let db = fixture();
         for kind in [ReportKind::MonthlyDetailed, ReportKind::MonthlyExcel] {
-            let html = generate(&mut db, &BudgetConfig::default(), &req(kind, 20260601, 20260801, 0)).unwrap();
+            let html = generate(&db, &BudgetConfig::default(), &req(kind, 20260601, 20260801, 0)).unwrap();
             assert!(html.contains("01-Aug-2026") && html.contains("31-Aug-2026") && !html.contains("01-Sep-2026"), "{kind:?}");
-            let html = generate(&mut db, &BudgetConfig::default(), &req(kind, 20260601, 20260601, 0)).unwrap();
+            let html = generate(&db, &BudgetConfig::default(), &req(kind, 20260601, 20260601, 0)).unwrap();
             assert!(html.contains("01-Jun-2026") && !html.contains("01-Jul-2026"), "{kind:?}");
         }
     }
@@ -1282,9 +1308,9 @@ mod tests {
     fn the_reports_this_run_wrote_are_deleted_at_exit_and_nothing_else() {
         let cfg = BudgetConfig::default();
         let shell = shell(false);
-        let mut db = fixture();
-        run(&mut db, &cfg, &req(ReportKind::Print, 20260601, 20260601, 0), &shell).unwrap();
-        print_this_month(&mut db, &cfg, &month(20260601), &shell).unwrap();
+        let db = fixture();
+        run(&db, &cfg, &req(ReportKind::Print, 20260601, 20260601, 0), &shell).unwrap();
+        print_this_month(&db, &cfg, &month(20260601), &shell).unwrap();
         // Another run's report and an unrelated file in the same folder stay.
         let (other, notes) = (shell.dir.join("bgt-report-other-run.html"), shell.dir.join("notes.txt"));
         std::fs::write(&other, "x").unwrap();
@@ -1297,6 +1323,17 @@ mod tests {
         left.sort();
         assert_eq!(left, [other, notes]);
         assert_eq!(shell.created.delete_all(), 0, "each file is deleted once");
+    }
+
+    #[test]
+    fn exit_cleanup_preserves_a_report_edited_in_another_program() {
+        let shell = shell(false);
+        let path = write_report(&shell.dir, "first version").unwrap();
+        shell.created(&path);
+        std::fs::write(&path, "a copy edited in the viewer").unwrap();
+        assert_eq!(shell.created.delete_all(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a copy edited in the viewer");
+        drop(shell);
     }
 
     #[test]

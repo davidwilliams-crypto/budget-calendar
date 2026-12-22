@@ -1,18 +1,27 @@
 name: CI
 
+# One gate run per change: pull requests, and pushes to master. A push to any other branch used to run
+# the gate a second time beside its pull request, and a release tag ran it beside release.yml, which
+# runs the same gate itself.
 on:
   push:
+    branches: [master]
   pull_request:
 
 permissions:
   contents: read
+
+# A newer push to a pull request replaces the run for the older one. Runs on master are never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   release-gate:
     runs-on: windows-2025
     timeout-minutes: 120
     env:
-      # rust-toolchain.toml still names a GNU toolchain that releases do not use; this overrides it.
+      # Pin the Windows compiler for CI and tagged releases.
       RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
       BUDGET_CHROME: C:\Program Files\Google\Chrome\Application\chrome.exe
     steps:
@@ -22,7 +31,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 24.19.0
+          node-version: 24.24.0
       - name: Install the Rust toolchain
         shell: powershell
         run: |
@@ -36,7 +45,7 @@ jobs:
       # The browser tests drive the Chrome already on the runner; this only adds the Playwright library.
       - name: Install Playwright
         shell: powershell
-        run: npm install --no-save --no-package-lock --prefix target/ci-tools playwright@1.58.2
+        run: npm install --no-save --no-package-lock --prefix target/ci-tools playwright@1.66.0
       - name: Run the release gate
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-gate.ps1

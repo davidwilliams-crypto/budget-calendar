@@ -7,6 +7,7 @@
 //! cannot reach it stays in memory only, with the error showing, until a later save succeeds.
 //!
 //! Writing and removing share one queue, so a save can never be undone by a write still running.
+//! A budget open in several windows has one copy for each window with unsaved work.
 use crate::shared_client;
 use budget_core::{bgt, BudgetDb, Payment};
 use eframe::egui;
@@ -24,6 +25,8 @@ const DELAY: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(30);
 const COPY_VERSION: u32 = 1;
 const EXTENSION: &str = "recovery";
+/// Copies kept for one budget: one for each window holding unsaved work, or left by one that stopped.
+const SLOTS: usize = 8;
 const MAX_LOG_BYTES: u64 = 64 * 1024;
 
 /// The per-user application data folder. It follows the profile folder rather than `LOCALAPPDATA`,
@@ -37,6 +40,13 @@ pub fn fingerprint(bytes: &[u8]) -> u64 {
 
 fn copy_path(dir: &Path, budget: &Path) -> PathBuf {
     dir.join(format!("{:016x}.{EXTENSION}", fingerprint(crate::recent_key(budget).as_bytes())))
+}
+
+/// Every place a copy of `budget` can be, the usual one first.
+fn slots(dir: &Path, budget: &Path) -> Vec<PathBuf> {
+    let first = copy_path(dir, budget);
+    let stem = first.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default().to_string();
+    (0..SLOTS).map(|n| if n == 0 { first.clone() } else { dir.join(format!("{stem}-{n}.{EXTENSION}")) }).collect()
 }
 
 fn owner_path(copy: &Path) -> PathBuf { copy.with_extension("owner") }
@@ -56,6 +66,13 @@ pub struct Job {
     edits: u64,
 }
 
+impl Drop for Job {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
+}
+
 impl Job {
     /// `None` for a file that is sealed while the draft has no password (an unsealed backup being
     /// restored): a copy would be less protected than the budget, so none is written.
@@ -73,22 +90,33 @@ struct RecoveryCopy { version: u32, key: String, path: String, written_ms: u64, 
 
 fn millis(time: SystemTime) -> u64 { time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 
-fn write(dir: &Path, job: &Job) -> Result<(), String> {
+fn write(copy: &Path, job: &Job) -> Result<(), String> {
     let text = bgt::save_str(&job.payments, &job.adjustments, &job.notes, job.password.as_deref())?;
-    let copy = RecoveryCopy { version: COPY_VERSION, key: crate::recent_key(&job.path), path: job.path.display().to_string(),
+    let content = RecoveryCopy { version: COPY_VERSION, key: crate::recent_key(&job.path), path: job.path.display().to_string(),
         written_ms: millis(SystemTime::now()), base: job.base, text };
-    shared_client::save_protected(&copy_path(dir, &job.path), &copy)
+    shared_client::save_protected(copy, &content)
+}
+
+/// Unsaved work of `budget` that a stopped window left at `file` and nobody has answered for.
+fn holds_work(file: &Path, budget: &Path) -> bool {
+    file.is_file() && shared_client::load_protected::<RecoveryCopy>(file)
+        .is_ok_and(|copy| copy.version == COPY_VERSION && copy.key == crate::recent_key(budget))
 }
 
 /// Marks a copy as belonging to a window that is still running. The operating system releases it
-/// however the window ends, so a copy without a holder was left behind by a crash.
+/// however the window ends, so a copy without a holder was left behind by a crash. `Err` when another
+/// window holds it; no marker at all when it cannot be made, as in a folder that cannot be written.
 #[cfg(windows)]
-fn hold_owner(path: &Path) -> Option<std::fs::File> {
+fn hold_owner(path: &Path) -> Result<Option<std::fs::File>, ()> {
     use std::os::windows::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(path).ok()
+    match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(path) {
+        Ok(marker) => Ok(Some(marker)),
+        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => Err(()),
+        Err(_) => Ok(None),
+    }
 }
 #[cfg(not(windows))]
-fn hold_owner(_path: &Path) -> Option<std::fs::File> { None }
+fn hold_owner(_path: &Path) -> Result<Option<std::fs::File>, ()> { Ok(None) }
 
 #[cfg(windows)]
 fn owner_is_held(path: &Path) -> bool {
@@ -111,7 +139,10 @@ pub struct Offer {
 /// What to do about a copy, from what is known about it and about the budget file.
 #[derive(Debug, PartialEq)]
 enum Decision {
+    /// It belongs to another budget.
     Ignore,
+    /// The file already holds exactly this work.
+    Saved,
     Offer { file_changed: bool },
 }
 
@@ -124,26 +155,54 @@ fn decide(copy: &RecoveryCopy, key: &str, current: Option<u64>) -> Decision {
     if copy.key != key { return Decision::Ignore; }
     let Some(current) = current else { return Decision::Offer { file_changed: false } };
     if copy.base == Some(current) { return Decision::Offer { file_changed: false }; }
-    if fingerprint(&bgt::latin1_encode(&copy.text)) == current { Decision::Ignore } else { Decision::Offer { file_changed: true } }
+    if fingerprint(&bgt::latin1_encode(&copy.text)) == current { Decision::Saved } else { Decision::Offer { file_changed: true } }
 }
 
 /// The result of looking for a copy of a budget.
 pub enum Found { Nothing, Offer(Offer), Unreadable }
 
-/// Looks for a copy of `budget`, whose file has the fingerprint `current`. Most opens stop at the
-/// first check, in the local folder, without touching a budget that may sit on a slow share.
+/// Looks for a copy of `budget`, whose file has the fingerprint `current`: the newest one, when
+/// several windows left theirs. Most opens stop at the first check, in the local folder, without
+/// touching a budget that may sit on a slow share.
 pub fn find(dir: &Path, budget: &Path, current: Option<u64>) -> Found {
-    let file = copy_path(dir, budget);
-    if !file.is_file() || owner_is_held(&owner_path(&file)) { return Found::Nothing; }
-    let Ok(copy) = shared_client::load_protected::<RecoveryCopy>(&file) else { return Found::Unreadable };
-    if copy.version != COPY_VERSION { return Found::Unreadable; }
-    match decide(&copy, &crate::recent_key(budget), current) {
-        Decision::Ignore => Found::Nothing,
-        Decision::Offer { file_changed } => {
-            let written = chrono::DateTime::<chrono::Local>::from(UNIX_EPOCH + Duration::from_millis(copy.written_ms));
-            Found::Offer(Offer { budget: budget.to_path_buf(), bytes: bgt::latin1_encode(&copy.text), file,
-                written: written.format("%Y-%m-%d %H:%M:%S").to_string(), file_changed })
+    let mut newest: Option<(RecoveryCopy, PathBuf, bool)> = None;
+    let mut unreadable = false;
+    for file in slots(dir, budget) {
+        if !file.is_file() || owner_is_held(&owner_path(&file)) { continue; }
+        let Some(copy) = shared_client::load_protected::<RecoveryCopy>(&file).ok().filter(|copy| copy.version == COPY_VERSION) else {
+            unreadable = true;
+            continue;
+        };
+        match decide(&copy, &crate::recent_key(budget), current) {
+            Decision::Ignore => {}
+            // Kept, it would be offered as unsaved work once the file moves on.
+            Decision::Saved => { let _ = std::fs::remove_file(&file); }
+            Decision::Offer { file_changed } => {
+                if newest.as_ref().is_none_or(|(other, ..)| other.written_ms < copy.written_ms) { newest = Some((copy, file, file_changed)); }
+            }
         }
+    }
+    let Some((copy, file, file_changed)) = newest else { return if unreadable { Found::Unreadable } else { Found::Nothing } };
+    let written = i64::try_from(copy.written_ms).ok()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map(|time| time.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| "Unknown date".to_string());
+    Found::Offer(Offer { budget: budget.to_path_buf(), bytes: bgt::latin1_encode(&copy.text), file, written, file_changed })
+}
+
+/// The copy this window writes, with the marker that keeps other windows off it.
+struct Claim { first: PathBuf, copy: PathBuf, marker: Option<std::fs::File> }
+
+#[derive(Default)]
+struct Place {
+    claim: Option<Claim>,
+    /// The copy this window's draft was restored from: its next copy takes that place.
+    restored: Option<PathBuf>,
+}
+
+impl Place {
+    fn release(&mut self) {
+        if let Some(claim) = self.claim.take() { drop(claim.marker); let _ = std::fs::remove_file(owner_path(&claim.copy)); }
     }
 }
 
@@ -153,6 +212,7 @@ struct Shared {
     latest: Mutex<Option<Job>>,
     written: AtomicU64,
     failed: AtomicBool,
+    place: Mutex<Place>,
     waker: Mutex<Option<egui::Context>>,
 }
 
@@ -160,51 +220,71 @@ impl Shared {
     /// Writes the newest edit unless that is already done. Returns whether a write failed.
     fn write_latest(&self, latest: Option<Job>) -> bool {
         let Some(job) = latest.filter(|job| job.edits != self.written.load(Ordering::SeqCst)) else { return false };
-        let result = write(&self.dir, &job);
+        let result = self.claim(&job.path).and_then(|copy| write(&copy, &job));
         if result.is_ok() { self.written.store(job.edits, Ordering::SeqCst); }
         result.is_err()
     }
-    fn newest(&self) -> Option<Job> { self.latest.lock().ok().and_then(|job| job.clone()) }
-}
+    /// Where this window's copy of `budget` goes. A copy another window writes, or one that still holds
+    /// unsaved work nobody has answered for, is never replaced.
+    fn claim(&self, budget: &Path) -> Result<PathBuf, String> {
+        // It never waits: the panic hook comes here too, whatever another thread was doing.
+        let mut place = match self.place.try_lock() {
+            Ok(place) => place,
+            Err(std::sync::TryLockError::Poisoned(place)) => place.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err("The copy is being written.".into()),
+        };
+        let first = copy_path(&self.dir, budget);
+        if let Some(claim) = place.claim.as_ref().filter(|claim| claim.first == first) { return Ok(claim.copy.clone()); }
+        place.release();
+        let _ = std::fs::create_dir_all(&self.dir);
+        let mut places = slots(&self.dir, budget);
+        // `false` sorts first.
+        places.sort_by_key(|copy| place.restored.as_ref() != Some(copy));
+        for copy in places {
+            let Ok(marker) = hold_owner(&owner_path(&copy)) else { continue };
+            let free = place.restored.as_ref() == Some(&copy) || !holds_work(&copy, budget);
+            place.claim = Some(Claim { first: first.clone(), copy: copy.clone(), marker });
+            if free { return Ok(copy); }
+            place.release();
+        }
+        Err("Every recovery copy of this budget is in use.".into())
+    }
 
-enum Command { Flush, Remove(PathBuf) }
-
-type Owner = Option<(PathBuf, Option<std::fs::File>)>;
-
-fn release(owner: &mut Owner) {
-    if let Some((path, file)) = owner.take() { drop(file); let _ = std::fs::remove_file(path); }
-}
-
-fn run(shared: &Shared, commands: Receiver<Command>) {
-    let mut owner: Owner = None;
-    for command in commands {
-        match command {
-            Command::Flush => {
-                let latest = shared.newest();
-                if let Some(job) = &latest {
-                    let path = owner_path(&copy_path(&shared.dir, &job.path));
-                    if owner.as_ref().is_none_or(|(held, _)| *held != path) {
-                        release(&mut owner);
-                        let _ = std::fs::create_dir_all(&shared.dir);
-                        owner = Some((path.clone(), hold_owner(&path)));
-                    }
-                }
-                if shared.write_latest(latest) {
-                    shared.failed.store(true, Ordering::SeqCst);
-                    if let Some(ctx) = shared.waker.lock().ok().and_then(|ctx| ctx.clone()) { ctx.request_repaint(); }
-                }
-            }
-            Command::Remove(budget) => {
-                let file = copy_path(&shared.dir, &budget);
-                let holder = owner_path(&file);
-                if owner.as_ref().is_some_and(|(held, _)| *held == holder) { release(&mut owner); }
-                // Another window is still using this copy for edits of its own.
-                if !owner_is_held(&holder) { let _ = std::fs::remove_file(file); }
-            }
+    /// The edits of `budget` are saved or given up on: this window's copy goes, and no other.
+    fn remove(&self, budget: &Path) {
+        let Ok(mut place) = self.place.lock() else { return };
+        let restored = place.restored.take_if(|copy| slots(&self.dir, budget).contains(copy));
+        if place.claim.as_ref().is_some_and(|claim| claim.first == copy_path(&self.dir, budget)) {
+            // Removed while it is still held, so no window can find it without an owner.
+            if let Some(claim) = &place.claim { let _ = std::fs::remove_file(&claim.copy); }
+            place.release();
+        } else if let Some(copy) = restored {
+            if !owner_is_held(&owner_path(&copy)) { let _ = std::fs::remove_file(copy); }
         }
     }
-    release(&mut owner);
+
+    fn restored(&self, copy: PathBuf) { if let Ok(mut place) = self.place.lock() { place.restored = Some(copy); } }
+
+    fn newest(&self) -> Option<Job> { self.latest.lock().ok().and_then(|job| job.clone()) }
+    /// The edit count of the newest edit, read in place: `tick` asks on every frame, and cloning the
+    /// job to answer would copy every payment of the budget each time.
+    fn newest_edits(&self) -> Option<u64> { self.latest.lock().ok()?.as_ref().map(|job| job.edits) }
 }
+
+enum Command { Flush, Remove(PathBuf), Restored(PathBuf) }
+
+fn run(shared: &Shared, command: Command) {
+    match command {
+        Command::Flush => if shared.write_latest(shared.newest()) {
+            shared.failed.store(true, Ordering::SeqCst);
+            if let Some(ctx) = shared.waker.lock().ok().and_then(|ctx| ctx.clone()) { ctx.request_repaint(); }
+        },
+        Command::Remove(budget) => shared.remove(&budget),
+        Command::Restored(copy) => shared.restored(copy),
+    }
+}
+
+fn work(shared: &Shared, commands: Receiver<Command>) { for command in commands { run(shared, command); } }
 
 /// The budget's recovery copy: when it is due, and the worker that writes it.
 pub struct Journal {
@@ -224,7 +304,8 @@ pub struct Journal {
 
 impl Journal {
     pub fn new(dir: PathBuf) -> Journal {
-        let shared = Shared { dir, latest: Mutex::new(None), written: AtomicU64::new(0), failed: AtomicBool::new(false), waker: Mutex::new(None) };
+        let shared = Shared { dir, latest: Mutex::new(None), written: AtomicU64::new(0), failed: AtomicBool::new(false),
+            place: Mutex::new(Place::default()), waker: Mutex::new(None) };
         Journal { shared: Arc::new(shared), worker: None, delay: DELAY, retry: RETRY, first_unwritten: None, sent: None, hold_until: None, failure: false }
     }
 
@@ -237,15 +318,14 @@ impl Journal {
         if self.worker.is_none() {
             let (send, receive) = channel();
             let shared = self.shared.clone();
-            if let Ok(handle) = std::thread::Builder::new().name("recovery-journal".into()).spawn(move || run(&shared, receive)) {
+            if let Ok(handle) = std::thread::Builder::new().name("recovery-journal".into()).spawn(move || work(&shared, receive)) {
                 self.worker = Some((send, handle));
             }
         }
-        match (&self.worker, command) {
-            (Some((worker, _)), command) => { let _ = worker.send(command); }
+        match &self.worker {
+            Some((worker, _)) => { let _ = worker.send(command); }
             // Without a worker the window does the work: a pause is better than a lost copy.
-            (None, Command::Flush) => if self.shared.write_latest(self.shared.newest()) { self.shared.failed.store(true, Ordering::SeqCst); },
-            (None, Command::Remove(budget)) => { let _ = std::fs::remove_file(copy_path(&self.shared.dir, &budget)); }
+            None => run(&self.shared, command),
         }
     }
 
@@ -267,6 +347,15 @@ impl Journal {
         self.send(Command::Remove(budget.to_path_buf()));
     }
 
+    /// The draft on screen came from `copy`, so it keeps that place.
+    pub fn restored(&mut self, copy: &Path) { self.send(Command::Restored(copy.to_path_buf())); }
+
+    /// An offered copy was turned down. No window writes to it, or it would not have been offered.
+    pub fn discard(&mut self, copy: &Path) {
+        self.clear();
+        if !owner_is_held(&owner_path(copy)) { let _ = std::fs::remove_file(copy); }
+    }
+
     /// Hands a due copy to the worker. Returns how long until the next one is due, if one is waiting.
     pub fn tick(&mut self, ctx: &egui::Context, unfocused: bool) -> Option<Duration> {
         if let Ok(mut waker) = self.shared.waker.lock() { if waker.is_none() { *waker = Some(ctx.clone()); } }
@@ -275,7 +364,7 @@ impl Journal {
             self.sent = None; self.failure = true; self.hold_until = Some(now + self.retry);
             self.first_unwritten.get_or_insert(now);
         }
-        let latest = self.shared.newest()?.edits;
+        let latest = self.shared.newest_edits()?;
         if self.shared.written.load(Ordering::SeqCst) == latest || self.sent == Some(latest) { return None; }
         if let Some(until) = self.hold_until.filter(|until| *until > now) { return Some(until - now); }
         let due = self.first_unwritten.unwrap_or(now) + self.delay;
@@ -293,6 +382,7 @@ impl Drop for Journal {
     /// Finishes the queue, so a save just before closing also removes its copy.
     fn drop(&mut self) {
         if let Some((send, handle)) = self.worker.take() { drop(send); let _ = handle.join(); }
+        if let Ok(mut place) = self.shared.place.lock() { place.release(); }
     }
 }
 
@@ -300,9 +390,9 @@ static PANIC_TARGET: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 static IN_PANIC_HOOK: AtomicBool = AtomicBool::new(false);
 
 /// One line for the log. It takes no panic message: those can quote values from the budget.
-fn crash_line(now: chrono::DateTime<chrono::Local>, thread: Option<&str>, location: Option<&std::panic::Location>) -> String {
+fn crash_line(now: jiff::ZonedDateTime, thread: Option<&str>, location: Option<&std::panic::Location>) -> String {
     let place = location.map_or_else(|| "an unknown place".to_string(), |at| format!("{}:{}", at.file(), at.line()));
-    format!("{} Budget Calendar {} ({}) stopped at {place} on thread {}\n", now.format("%Y-%m-%d %H:%M:%S"), crate::version::VERSION, crate::version::BUILD_ID, thread.unwrap_or("unnamed"))
+    format!("{} Budget Calendar {} ({}) stopped at {place} on thread {}\n", now.strftime("%Y-%m-%d %H:%M:%S"), crate::version::VERSION, crate::version::BUILD_ID, thread.unwrap_or("unnamed"))
 }
 
 fn append_log(dir: &Path, line: &str) {
@@ -320,7 +410,7 @@ pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if !IN_PANIC_HOOK.swap(true, Ordering::SeqCst) {
-            append_log(&app_dir(), &crash_line(chrono::Local::now(), std::thread::current().name(), info.location()));
+            append_log(&app_dir(), &crash_line(jiff::ZonedDateTime::now(), std::thread::current().name(), info.location()));
             let target = PANIC_TARGET.try_lock().ok().and_then(|target| target.clone());
             if let Some(shared) = target {
                 let latest = shared.latest.try_lock().ok().and_then(|job| job.clone());
@@ -356,7 +446,7 @@ mod tests {
         // The file moved on: the copy still holds edits it never received, and the user is told.
         assert_eq!(decide(&copy, &key, Some(2)), offer(true));
         // The file already holds exactly this work.
-        assert_eq!(decide(&copy, &key, Some(fingerprint(b""))), Decision::Ignore);
+        assert_eq!(decide(&copy, &key, Some(fingerprint(b""))), Decision::Saved);
         // A missing or damaged file has nothing to compare.
         assert_eq!(decide(&copy, &key, None), offer(false));
         // Another budget whose name hashed alike.
@@ -552,7 +642,7 @@ mod tests {
         let (other, _other_dir) = fixture();
         let mut newer = other.db.clone().unwrap();
         newer.notes = "Saved on another computer".into();
-        document::save_checked(&newer, &path, None, None).unwrap();
+        bgt::save_file(&path, &newer.to_text(None).unwrap()).unwrap();
         let (app, _scratch) = reopen(&dir, &path, None);
         assert!(app.dialogs.recovery.as_ref().expect("the unsaved work is still offered").file_changed);
 
@@ -571,7 +661,7 @@ mod tests {
         edit(&mut app);
         frame(&mut app, &ctx, false);
         wait(&mut app, &ctx, |app| copy_of(app, &path).exists());
-        document::save_checked(app.db.as_ref().unwrap(), &path, None, None).unwrap();
+        document::save_checked(app.db.as_ref().unwrap(), &path, None, app.saved_bytes.as_deref()).unwrap();
         app.journal.clear();
         drop(app);
         let (app, _scratch) = reopen(&dir, &path, None);
@@ -776,6 +866,84 @@ mod tests {
     }
 
     #[test]
+    fn two_windows_with_unsaved_work_each_keep_their_own_copy() {
+        const OTHER: &str = "Fixture note from the second window";
+        let (mut one, dir, path) = opened(None);
+        let ctx = gui(&one);
+        edit(&mut one);
+        frame(&mut one, &ctx, false);
+        wait(&mut one, &ctx, |app| copy_of(app, &path).exists());
+        let (mut two, _scratch) = reopen(&dir, &path, None);
+        assert!(two.dialogs.recovery.is_none(), "the first window is still using its copy");
+        two.db.as_mut().unwrap().notes = OTHER.into();
+        two.changed();
+        frame(&mut two, &ctx, false);
+        wait(&mut two, &ctx, |app| app.journal.shared.written.load(Ordering::SeqCst) == app.edits);
+        let stored = |file: &Path| shared_client::load_protected::<RecoveryCopy>(file).unwrap().text;
+        assert!(stored(&copy_of(&one, &path)).contains(EDIT), "the second window must not replace the first one's work");
+        // Both stop. The newest work is offered first, and turning it down offers the other.
+        for mut app in [one, two] { app.journal.clear(); drop(app); }
+        let (mut app, _scratch) = reopen(&dir, &path, None);
+        let first = app.dialogs.recovery.as_ref().expect("the second window's work").file.clone();
+        assert!(stored(&first).contains(OTHER));
+        app.answer_recovery(false);
+        assert!(!first.exists());
+        assert!(stored(&app.dialogs.recovery.as_ref().expect("the first window's work").file).contains(EDIT));
+        // Restored and saved, nothing is left to offer.
+        app.answer_recovery(true);
+        wait(&mut app, &ctx, |app| app.dirty);
+        assert_eq!(app.db.as_ref().unwrap().notes, EDIT);
+        assert!(app.save());
+        drop(app);
+        assert!(slots(&dir.join("recovery"), &path).iter().all(|file| !file.exists()));
+    }
+
+    #[test]
+    fn restoring_one_copy_leaves_the_other_for_the_next_open() {
+        let (app, dir, path) = opened(None);
+        crashed(app);
+        let left = copy_path(&dir.join("recovery"), &path);
+        let second = slots(&dir.join("recovery"), &path)[1].clone();
+        let mut copy: RecoveryCopy = shared_client::load_protected(&left).unwrap();
+        copy.written_ms += 1000;
+        shared_client::save_protected(&second, &copy).unwrap();
+        let (mut app, _scratch) = reopen(&dir, &path, None);
+        assert_eq!(app.dialogs.recovery.as_ref().unwrap().file, second);
+        app.answer_recovery(true);
+        let ctx = gui(&app);
+        wait(&mut app, &ctx, |app| app.dirty);
+        let before = std::fs::read(&left).unwrap();
+        frame(&mut app, &ctx, false);
+        wait(&mut app, &ctx, |app| app.journal.shared.written.load(Ordering::SeqCst) == app.edits);
+        assert!(app.save());
+        drop(app);
+        assert!(!second.exists(), "saved");
+        assert_eq!(std::fs::read(&left).unwrap(), before, "never answered for");
+    }
+
+    #[test]
+    fn discarding_for_a_budget_that_then_fails_to_open_keeps_the_copy() {
+        let (mut app, dir, path) = opened(None);
+        let ctx = gui(&app);
+        edit(&mut app);
+        frame(&mut app, &ctx, false);
+        wait(&mut app, &ctx, |app| copy_of(app, &path).exists());
+        app.discard_unsaved(PendingAction::Open(dir.join("missing.bgt")), &ctx);
+        wait(&mut app, &ctx, |app| app.opening.is_none());
+        assert!(app.dirty && app.file.as_deref() == Some(path.as_path()), "the budget stays on screen");
+        let other = dir.join("other.bgt");
+        std::fs::copy(&path, &other).unwrap();
+        let copy = copy_of(&app, &path);
+        app.journal.send(Command::Flush); // let the queue pass anything the discard put there
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(copy.exists(), "its unsaved work is still protected");
+        // Once another budget has taken its place, the copy goes.
+        app.discard_unsaved(PendingAction::Open(other.clone()), &ctx);
+        wait(&mut app, &ctx, |app| app.file.as_deref() == Some(other.as_path()));
+        wait(&mut app, &ctx, |_| !copy.exists());
+    }
+
+    #[test]
     fn a_save_in_another_window_leaves_this_windows_copy() {
         let (mut app, _dir, path) = opened(None);
         let ctx = gui(&app);
@@ -801,7 +969,7 @@ mod tests {
         assert!(!app.journal.shared.write_latest(latest));
         assert_eq!(std::fs::read(copy_of(&app, &path)).unwrap(), before);
 
-        let line = crash_line(chrono::Local::now(), Some("main"), Some(std::panic::Location::caller()));
+        let line = crash_line(jiff::ZonedDateTime::now(), Some("main"), Some(std::panic::Location::caller()));
         assert!(line.contains("recovery.rs:") && line.contains(crate::version::VERSION) && line.ends_with("on thread main\n"), "{line}");
         let dir = app.journal.dir().with_file_name("log-test");
         append_log(&dir, &line);

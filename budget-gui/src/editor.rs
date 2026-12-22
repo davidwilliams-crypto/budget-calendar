@@ -148,6 +148,8 @@ pub struct PaymentEditor {
     split_date: Option<i32>,
     /// Shown once an amount or schedule change needs the from-this-date-or-all choice.
     scope: Option<ChangeScope>,
+    /// The fields as first shown, to tell whether closing the editor would lose anything.
+    opened: Option<String>,
 }
 
 impl PaymentEditor {
@@ -187,9 +189,19 @@ impl PaymentEditor {
             no_weekends: payment.is_no_weekends(), early_pay: payment.is_early_pay(), tentative: payment.is_tentative(),
             reminder: payment.is_reminder(), sticky: payment.is_sticky(), grace: payment.grace_period_days.to_string(),
             amount_seed, loan_seed, error: None, confirm_past: None, notice: None, focus_description: true,
-            opened_from: None, split_date: None, scope: None,
+            opened_from: None, split_date: None, scope: None, opened: None,
         }
     }
+
+    fn fields(&self) -> String {
+        format!("{:?}", (
+            (&self.description, &self.amount, self.amount_kind == AmountKind::Expense, &self.category, &self.start_date, self.recurrence.label()),
+            (&self.frequency, self.end_mode, &self.end_date, &self.count, &self.loan_amount, self.enabled),
+            (self.no_weekends, self.early_pay, self.tentative, self.reminder, self.sticky, &self.grace)))
+    }
+
+    /// Something was typed or chosen that closing the editor would lose.
+    pub fn is_changed(&self) -> bool { self.opened.as_ref().is_some_and(|opened| *opened != self.fields()) }
 
     /// Edit `payment` as opened from its calendar occurrence on `date` ("Edit whole payment" on a
     /// transaction); `None` (the Payments page) edits every occurrence.
@@ -214,6 +226,8 @@ impl PaymentEditor {
     /// and a tentative payment can neither end when a loan is paid nor move off weekends.
     fn tentative_enabled(&self) -> bool { self.effective_end_mode() != END_MODE_LOAN_PAID }
     fn loan_end_enabled(&self) -> bool { !self.tentative }
+    /// Changed amounts carried through a loan would add up to more than was borrowed.
+    fn sticky_enabled(&self) -> bool { self.effective_end_mode() != END_MODE_LOAN_PAID || self.sticky }
     fn weekend_options_enabled(&self) -> bool { !self.tentative }
 
     /// A warning when applying `p` rewrites occurrences before `today` (amount or schedule changed).
@@ -250,12 +264,7 @@ impl PaymentEditor {
             return Err(SAME_CATEGORY_ERROR.into());
         }
         let except = self.payment_id.and_then(|id| db.get_by_id(id));
-        if !db.is_valid_description(&p.description, except) {
-            return Err("Description is already used as a category.".into());
-        }
-        if !db.is_valid_category(p.category.as_deref(), except) {
-            return Err("Category is reserved or already used as a payment description.".into());
-        }
+        budget_core::commands::check_names(db, &p, except)?;
         p.start_date = parse_iso_date(&self.start_date).map_err(|e| format!("Start date: {e}"))?;
         p.freq_type = self.recurrence.freq_type(p.freq_type);
         // The engine emits the start date itself as the first "last weekday" payment, so a start
@@ -306,6 +315,10 @@ impl PaymentEditor {
         let legacy_pair = self.original.is_tentative() && self.original.end_mode() == END_MODE_LOAN_PAID;
         if p.is_tentative() && p.end_mode() == END_MODE_LOAN_PAID && !legacy_pair {
             return Err("A loan payment cannot be tentative. Clear Tentative or choose another end condition.".into());
+        }
+        let legacy_carry = self.original.is_sticky() && self.original.end_mode() == END_MODE_LOAN_PAID;
+        if p.is_sticky() && p.end_mode() == END_MODE_LOAN_PAID && !legacy_carry {
+            return Err("A loan payment cannot carry changed amounts forward. Clear that option or choose another end condition.".into());
         }
         // An untouched value is kept as loaded; a typed one must be a whole number of days.
         if self.grace.trim() != self.original.grace_period_days.to_string() {
@@ -372,12 +385,13 @@ impl PaymentEditor {
     /// `sunday_first` lays out the date pickers like the calendar grid; `today` decides whether
     /// an edit rewrites past occurrences and needs confirming.
     pub fn show(&mut self, ctx: &egui::Context, t: &Tokens, db: &BudgetDb, sunday_first: bool, today: i32) -> PaymentAction {
+        if self.opened.is_none() { self.opened = Some(self.fields()); }
         if dialog_escape(ctx) { return PaymentAction::Cancel; }
         let mut action = PaymentAction::None;
         let mut enter = false;
         let mut apply = false;
         egui::Modal::new(egui::Id::new("payment_editor")).frame(t.card()).show(ctx, |ui| {
-            ui.set_width(560.0_f32.min((ctx.screen_rect().width() - 64.0).max(240.0)));
+            ui.set_width(560.0_f32.min((ctx.content_rect().width() - 64.0).max(240.0)));
             ui.spacing_mut().item_spacing = egui::vec2(8.0, FIELD_GAP);
             ui.heading(if self.payment_id.is_some() { "Edit payment" } else { "Add payment" });
             ui.label(RichText::new(match (self.payment_id, self.split_date) {
@@ -391,7 +405,7 @@ impl PaymentEditor {
             let reserved_height = if self.error.is_some() { 320.0 } else { 250.0 } + pinned;
             ScrollArea::vertical().id_salt("payment_editor_scroll")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .max_height((ctx.screen_rect().height() - reserved_height).max(160.0)).show(ui, |ui| {
+                .max_height((ctx.content_rect().height() - reserved_height).max(160.0)).show(ui, |ui| {
                 form_section(ui, "Payment details", t, |ui| {
                     let response = text_field(ui, "Description", &mut self.description, "e.g. Rent or salary", t);
                     enter |= submitted(ui, &response);
@@ -413,7 +427,7 @@ impl PaymentEditor {
                 });
                 ui.add_space(SECTION_GAP);
                 form_section(ui, "Schedule", t, |ui| {
-                    enter |= date_field(ui, "Start date", "payment_start_date", &mut self.start_date, &mut self.start_picker, self.original.start_date, sunday_first, t);
+                    enter |= date_field(ui, "Start date", "payment_start_date", &mut self.start_date, &mut self.start_picker, self.original.start_date, sunday_first, today, t);
                     let mut recurrence = self.recurrence;
                     field(ui, "Repeat", t, |ui, label| {
                         ComboBox::from_id_salt("payment_recurrence").width(ui.available_width())
@@ -460,7 +474,7 @@ impl PaymentEditor {
                             }).response.labelled_by(label);
                         });
                         match self.end_mode {
-                            END_MODE_DATE => { enter |= date_field(ui, "End date", "payment_end_date", &mut self.end_date, &mut self.end_picker, self.original.end_date, sunday_first, t); }
+                            END_MODE_DATE => { enter |= date_field(ui, "End date", "payment_end_date", &mut self.end_date, &mut self.end_picker, self.original.end_date, sunday_first, today, t); }
                             END_MODE_N_PAYS => {
                                 let response = text_field(ui, "Number of payments", &mut self.count, "e.g. 12", t);
                                 enter |= submitted(ui, &response);
@@ -499,7 +513,8 @@ impl PaymentEditor {
                         });
                         ui.checkbox(&mut self.reminder, "Reminder")
                             .on_hover_text("A marker for your own reference. It does not change amounts, dates or balances.");
-                        ui.checkbox(&mut self.sticky, "Carry changed amounts forward")
+                        ui.add_enabled(self.sticky_enabled(), egui::Checkbox::new(&mut self.sticky, "Carry changed amounts forward"))
+                            .on_disabled_hover_text("Not available for loans: the carried amounts would overpay the loan.")
                             .on_hover_text("Later occurrences keep the last amount you changed before them, until the next change. Off: each occurrence uses the payment's amount unless you change it.");
                     });
                 });
@@ -538,6 +553,8 @@ pub struct TransactionEditor {
     error: Option<String>,
     focus_amount: bool,
     guard: ClickGuard,
+    /// The fields as first shown, to tell whether closing the editor would lose anything.
+    opened: Option<String>,
 }
 impl TransactionEditor {
     pub fn set_error(&mut self, error: String) { self.error = Some(error); }
@@ -548,8 +565,11 @@ impl TransactionEditor {
             loan_payment: payment.end_mode() == END_MODE_LOAN_PAID,
             tentative_payment: payment.is_tentative(),
             note: payment.get_note(date).unwrap_or_default(), flag: payment.get_flag(date),
-            scope: TransactionScope::Occurrence, error: None, focus_amount: true, guard: ClickGuard::default() }
+            scope: TransactionScope::Occurrence, error: None, focus_amount: true, guard: ClickGuard::default(), opened: None }
     }
+    fn fields(&self) -> String { format!("{:?}", (&self.amount, self.amount_kind == AmountKind::Expense, &self.note, self.flag, self.scope == TransactionScope::Future)) }
+    /// Something was typed or chosen that closing the editor would lose.
+    pub fn is_changed(&self) -> bool { self.opened.as_ref().is_some_and(|opened| *opened != self.fields()) }
     fn values(&self) -> Result<(f64, String, char), String> {
         let amount = if self.amount == self.amount_seed {
             if self.amount_kind == AmountKind::from_amount(self.seed_value) { self.seed_value } else { -self.seed_value }
@@ -558,6 +578,7 @@ impl TransactionEditor {
         Ok((amount, self.note.clone(), self.flag))
     }
     pub fn show(&mut self, ctx: &egui::Context, t: &Tokens) -> TransactionAction {
+        if self.opened.is_none() { self.opened = Some(self.fields()); }
         if dialog_escape(ctx) { return TransactionAction::Cancel; }
         let mut action = TransactionAction::None;
         let mut enter = false;
@@ -566,7 +587,7 @@ impl TransactionEditor {
         let (ignore_pointer, refocus) = self.guard.update(ctx);
         egui::Modal::new(egui::Id::new("transaction_editor")).frame(t.card()).show(ctx, |ui| {
             if ignore_pointer { ui.disable(); }
-            ui.set_width(520.0_f32.min((ctx.screen_rect().width() - 64.0).max(240.0)));
+            ui.set_width(520.0_f32.min((ctx.content_rect().width() - 64.0).max(240.0)));
             ui.spacing_mut().item_spacing = egui::vec2(8.0, FIELD_GAP);
             ui.horizontal(|ui| {
                 ui.heading("Edit transaction");
@@ -576,7 +597,7 @@ impl TransactionEditor {
             let reserved_height = if self.error.is_some() { 360.0 } else { 290.0 };
             ScrollArea::vertical().id_salt("transaction_editor_scroll")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .max_height((ctx.screen_rect().height() - reserved_height).max(160.0)).show(ui, |ui| {
+                .max_height((ctx.content_rect().height() - reserved_height).max(160.0)).show(ui, |ui| {
                 form_section(ui, "Transaction details", t, |ui| {
                     let response = amount_field(ui, &mut self.amount, &mut self.amount_kind, t);
                     enter |= submitted(ui, &response);
@@ -680,7 +701,7 @@ pub(crate) fn dialog_footer(ui: &mut egui::Ui, primary: &str, destructive: Optio
 }
 /// Escape cancels a dialog, unless a popup (combo box, date picker) is open and should close first.
 pub(crate) fn dialog_escape(ctx: &egui::Context) -> bool {
-    !ctx.memory(|m| m.any_popup_open()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
 /// Swallows the second click of the double-click whose first click opened a dialog. Without it the
 /// second click lands on whatever control the modal placed under the pointer (e.g. Delete).
@@ -802,7 +823,7 @@ fn scope_choice(ui: &mut egui::Ui, scope: &mut ChangeScope, date: i32, t: &Token
         });
 }
 #[allow(clippy::too_many_arguments)]
-fn date_field(ui: &mut egui::Ui, label: &str, id: &str, value: &mut String, picker: &mut Option<DatePicker>, fallback: i32, sunday_first: bool, t: &Tokens) -> bool {
+fn date_field(ui: &mut egui::Ui, label: &str, id: &str, value: &mut String, picker: &mut Option<DatePicker>, fallback: i32, sunday_first: bool, today: i32, t: &Tokens) -> bool {
     let mut entered = false;
     let button = field(ui, label, t, |ui, label| ui.horizontal(|ui| {
         // The icon button is 36px wide, so the input lines up with full-width fields' right edge.
@@ -822,19 +843,23 @@ fn date_field(ui: &mut egui::Ui, label: &str, id: &str, value: &mut String, pick
     let popup_id = ui.make_persistent_id(id);
     if button.clicked() {
         *picker = Some(DatePicker::new(value, fallback, sunday_first));
-        ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+        egui::Popup::toggle_id(ui.ctx(), popup_id);
     }
-    egui::popup::popup_below_widget(ui, popup_id, &button, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+    egui::Popup::from_response(&button).id(popup_id).open_memory(None).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         if let Some(picker) = picker {
-            if let Some(date) = date_picker(ui, picker, value, t) {
+            if let Some(date) = date_picker(ui, picker, value, today, t) {
                 *value = sdate(date);
-                ui.memory_mut(|memory| memory.close_popup());
+                egui::Popup::close_id(ui.ctx(), popup_id);
+                // The chosen day's button is gone: the keyboard carries on from the date it filled in.
+                button.request_focus();
             }
         }
     });
     entered
 }
-fn date_picker(ui: &mut egui::Ui, picker: &mut DatePicker, selected: &str, t: &Tokens) -> Option<i32> {
+/// `today` is the app's date, which is the household's for a shared budget (and `--today` when given):
+/// the Today button must agree with the calendar's today marker, not with this computer's clock.
+fn date_picker(ui: &mut egui::Ui, picker: &mut DatePicker, selected: &str, today: i32, t: &Tokens) -> Option<i32> {
     ui.set_width(266.0);
     ui.spacing_mut().item_spacing = egui::vec2(4.0, 5.0);
     let mut chosen = None;
@@ -863,7 +888,7 @@ fn date_picker(ui: &mut egui::Ui, picker: &mut DatePicker, selected: &str, t: &T
             if cell % 7 == 6 { ui.end_row(); }
         }
     });
-    if theme::secondary_button(ui, "Today", t).clicked() { chosen = Some(Cal::today().get()); }
+    if theme::secondary_button(ui, "Today", t).clicked() { chosen = Some(today); }
     chosen
 }
 fn end_label(mode: i32) -> &'static str {
@@ -893,6 +918,8 @@ fn looks_like_formula(text: &str) -> bool {
 /// The result is rounded to cents as the original's amount box is (it reformats to two decimals
 /// before reading the value), so `10/3` is stored as 3.33 and months add up to the balance shown.
 pub(crate) fn parse_amount(text: &str, label: &str) -> Result<f64, String> {
+    // The app itself prints a true minus sign, so an amount copied from it must be accepted.
+    let text = &*text.replace('\u{2212}', "-");
     let value = match parse_plain_amount(text, label) {
         Ok(v) => v,
         Err(_) if looks_like_formula(text) => {
@@ -1012,6 +1039,29 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default()
         }, |ctx| { action = editor.show(ctx, t); });
         (output, action)
+    }
+
+    #[test]
+    fn the_date_pickers_today_button_gives_the_apps_date_not_the_computers() {
+        let (ctx, t) = transaction_context();
+        // A household in another time zone, or `--today`: never this computer's own date.
+        let today = 20200229;
+        let mut picker = DatePicker::new("2026-10-15", 20261015, true);
+        let mut chosen = None;
+        let mut run = |events: Vec<egui::Event>| {
+            let mut picked = None;
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 500.0))), events, ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| picked = date_picker(ui, &mut picker, "2026-10-15", today, &t)); });
+            (output, picked)
+        };
+        let pos = transaction_label(&run(Vec::new()).0, "Today").center();
+        run(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let (_, picked) = run(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+            chosen = chosen.or(picked);
+        }
+        assert_eq!(chosen, Some(today));
     }
 
     fn transaction_label(output: &egui::FullOutput, label: &str) -> egui::Rect {
@@ -1562,6 +1612,25 @@ mod tests {
         assert!(!e.tentative_enabled());
         e.end_mode = END_MODE_INDEFINITE;
         assert!(e.tentative_enabled());
+    }
+
+    #[test]
+    fn a_new_loan_payment_cannot_carry_changed_amounts_forward() {
+        let mut e = loan_editor();
+        assert!(!e.sticky_enabled());
+        e.sticky = true;
+        assert!(e.build(&db()).unwrap_err().contains("carry changed amounts"));
+        assert!(e.sticky_enabled(), "a box that is on can be switched off");
+        let mut p = Payment::new(20260101);
+        p.description = "Old loan".into(); p.amount = -100.0; p.freq_type = 'm';
+        p.set_end_mode(END_MODE_LOAN_PAID); p.loan_amount = 1000.0; p.set_sticky(true);
+        assert!(PaymentEditor::edit_at(&p, None).build(&db()).is_ok(), "an older file's loan stays editable");
+    }
+
+    #[test]
+    fn an_amount_copied_from_the_app_is_understood() {
+        assert_eq!(parse_amount("\u{2212}1,250.50", "Amount"), Ok(-1250.5));
+        assert_eq!(parse_amount("1000\u{2212}250", "Amount"), Ok(750.0));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {api,ApiError,OfflineError,connection,isOffline} from '../public/api.mjs';
+import {api,ApiError,OfflineError,connection,isOffline,isUnavailable,checkedAccount,checkedBudgets} from '../public/api.mjs';
 import {syncStatus,syncAge,updateAllowed} from '../public/status.mjs';
 
 const now=Date.UTC(2026,9,30,12);
@@ -39,6 +39,20 @@ test('the update prompt waits for forms, queued saves and conflicts',()=>{
  assert.equal(updateAllowed(clear),true);
  for(const blocked of [{sheetOpen:true},{signInForm:true},{pending:1},{conflict:true},{busy:true}])assert.equal(updateAllowed({...clear,...blocked}),false,JSON.stringify(blocked));
 });
+test('only a confirmed account and a unique household list can be opened',async()=>{
+ const member={id:'member-id',username:'owner'};
+ assert.deepEqual(checkedAccount(member,' Owner ','member-id'),member);
+ assert.throws(()=>checkedAccount(member,'owner','other-id'));
+ assert.throws(()=>checkedAccount(member,'different'));
+ assert.throws(()=>checkedAccount({...member,id:'other:account'}));
+ const home={id:'home-id',name:'Fixture',revision:1,role:'owner'};
+ assert.deepEqual(checkedBudgets([home]),[home]);
+ for(const invalid of [null,[home,home],[{...home,id:'../me'}],[{...home,revision:0}],[{...home,role:'unexpected'}]])assert.throws(()=>checkedBudgets(invalid));
+ reset();
+ const calls=respond(new Response('{}'));
+ await api('/budgets/home-id/commits',{},'POST',member.id);
+ assert.equal(calls[0][1].headers['X-Budget-Account'],member.id);
+});
 test('a browser network failure becomes a typed offline error with plain words',async()=>{
  reset();respond(new TypeError('Failed to fetch'));
  await assert.rejects(api('/me'),error=>error instanceof OfflineError&&!(error instanceof ApiError)&&!/fetch/i.test(error.message));
@@ -54,8 +68,16 @@ test('any reply from the service, even an error, means it is reachable',async()=
  await assert.rejects(api('/me'),error=>error instanceof ApiError&&error.status===500&&error.message==='Service broke');
  assert.equal(connection.reachable,true);assert.equal(isOffline(),false);
 });
-test('an unreadable reply is a real error, not offline',async()=>{
+test('an error page from a proxy keeps its status, so saved work still opens',async()=>{
  reset();respond(new Response('<html>Bad gateway</html>',{status:502}));
+ await assert.rejects(api('/me'),error=>error instanceof ApiError&&error.status===502&&isUnavailable(error)&&/\(502\)/.test(error.message));
+ assert.equal(isOffline(),false);
+ reset();respond(new Response('<html>Sign in</html>',{status:401}));
+ await assert.rejects(api('/me'),error=>error instanceof ApiError&&error.status===401&&!isUnavailable(error));
+ assert.equal(isUnavailable(new OfflineError()),true);assert.equal(isUnavailable(Error('A damaged budget')),false);
+});
+test('an unreadable reply is a real error, not offline',async()=>{
+ reset();respond(new Response('<html>Welcome</html>',{status:200}));
  await assert.rejects(api('/me'),error=>!(error instanceof OfflineError)&&/unreadable/.test(error.message));
  assert.equal(isOffline(),false);
 });

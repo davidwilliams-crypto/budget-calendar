@@ -51,6 +51,85 @@ impl Drop for TestDir {
 }
 
 #[test]
+fn oversized_or_newly_created_destination_is_never_overwritten() {
+    let dir = TestDir::new();
+    let path = dir.file("generated.bgt");
+    fs::write(&path, b"other writer").unwrap();
+    let error = bgt::save_if_unchanged(&path, "edits", None).unwrap_err();
+    assert!(error.contains("changed on disk"));
+    assert_eq!(fs::read(&path).unwrap(), b"other writer");
+    assert!(bgt::save_if_unchanged(&path, "edits", Some(b"old bytes")).is_err());
+    assert_eq!(bgt::read_limited(&path, 12).unwrap(), b"other writer");
+    assert_eq!(bgt::read_limited(&path, 11).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    let length = bgt::MAX_FILE_BYTES as u64 + 1;
+    fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(length).unwrap();
+    assert!(bgt::load_file(&path, 20261215, None).is_err());
+    assert!(bgt::save_file(&path, "edits").is_err());
+    assert_eq!(fs::metadata(&path).unwrap().len(), length);
+    assert_eq!(dir.entries(), ["generated.bgt"]);
+}
+
+#[test]
+fn oversized_config_is_preserved_when_loading_defaults() {
+    let dir = TestDir::new();
+    let path = dir.file(".budgetrc");
+    let content = vec![b'x'; 1024 * 1024 + 1];
+    fs::write(&path, &content).unwrap();
+    let config = BudgetConfig::load(&path);
+    assert!(config.save(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), content);
+}
+
+#[test]
+fn two_windows_keep_each_others_settings_and_recent_files() {
+    let dir = TestDir::new();
+    let rc = dir.file(".budgetrc");
+    BudgetConfig { currency_prefix: "CHF".into(), recent_file: vec!["a".into()], ..Default::default() }.save(&rc).unwrap();
+    let mut one = BudgetConfig::load(&rc);
+    let mut one_known = one.clone();
+    let mut two = one.clone();
+    let mut two_known = one.clone();
+    two.add_recent_file("b");
+    two.show_decimals_in_cv = true;
+    two.save_changes(&mut two_known, &rc).unwrap();
+    one.dark_appearance = true;
+    one.add_recent_file("c");
+    one.save_changes(&mut one_known, &rc).unwrap();
+    // The first window saves again without a change of its own, as it does when it closes.
+    one.save_changes(&mut one_known, &rc).unwrap();
+    let saved = BudgetConfig::load(&rc);
+    assert!(saved.show_decimals_in_cv && saved.dark_appearance, "both windows' choices stay");
+    assert_eq!((saved.currency_prefix.as_str(), saved.recent_file), ("CHF", vec!["c".to_string(), "b".into(), "a".into()]));
+    // A file taken off the list stays off.
+    one.recent_file.retain(|f| f != "b");
+    one.save_changes(&mut one_known, &rc).unwrap();
+    assert_eq!(BudgetConfig::load(&rc).recent_file, ["c", "a"]);
+    // Opening files past the end of a full list drops only the oldest.
+    for f in ["d", "e", "f", "g"] { one.add_recent_file(f); one.save_changes(&mut one_known, &rc).unwrap(); }
+    assert_eq!(BudgetConfig::load(&rc).recent_file, ["g", "f", "e", "d", "c"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn settings_that_could_not_be_read_at_the_start_are_not_replaced_by_defaults() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = TestDir::new();
+    let rc = dir.file(".budgetrc");
+    BudgetConfig { currency_prefix: "CHF".into(), recent_file: vec!["a".into()], ..Default::default() }.save(&rc).unwrap();
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&rc).unwrap();
+    let mut config = BudgetConfig::load(&rc);
+    let mut known = config.clone();
+    assert_eq!(config.currency_prefix, "$", "the app starts on the defaults");
+    config.add_recent_file("b");
+    assert!(config.save_changes(&mut known, &rc).is_err(), "still held");
+    drop(held);
+    config.save_changes(&mut known, &rc).unwrap();
+    let saved = BudgetConfig::load(&rc);
+    assert_eq!((saved.currency_prefix.as_str(), saved.recent_file), ("CHF", vec!["b".to_string(), "a".into()]));
+}
+
+#[test]
 fn new_file_preserves_legacy_latin1_bytes() {
     let dir = TestDir::new();
     let path = dir.file("new.bgt");
@@ -137,10 +216,10 @@ fn backups_made_through_another_spelling_share_one_numbering_and_cap() {
 
     // the log lists the backups, but is not one of them
     let backups: Vec<String> = dir.entries().into_iter().filter(|e| e.to_lowercase().contains(".bgt.bak") && !e.to_lowercase().ends_with(".baklog")).collect();
-    assert_eq!(backups.len(), bgt::MAX_BACKUPS, "{backups:?}");
-    // v0 (the first of today) and v4..v12 survive whichever spelling made them; v1..v3 were pruned.
+    assert_eq!(backups.len(), bgt::MAX_BACKUPS + 1, "{backups:?}");
+    // v0 (the first of today) and v3..v12 survive whichever spelling made them. Only v1 and v2 were pruned.
     assert_eq!(fs::read(dir.file("home.bgt.bak")).unwrap(), b"v0");
-    for index in 4..=12 {
+    for index in 3..=12 {
         assert_eq!(fs::read(dir.file(&format!("home.bgt.bak.{index}"))).unwrap(), format!("v{index}").as_bytes());
     }
     assert_eq!(fs::read(dir.file("home.bgt")).unwrap(), b"v13");
@@ -160,17 +239,16 @@ fn only_the_newest_backups_are_kept_and_numbering_continues() {
         bgt::save_file(&path, &format!("v{n}")).unwrap();
     }
 
-    // Twelve saves made backups .bak (v0) .. .bak.11 (v11); the first of today stays and the two
-    // oldest after it were pruned.
+    // Keep today's first backup (v0) as well as v2 through v11.
     assert_eq!(fs::read(dir.file("budget.bgt.bak")).unwrap(), b"v0");
     assert!(!dir.file("budget.bgt.bak.1").exists());
-    assert!(!dir.file("budget.bgt.bak.2").exists());
-    for index in 3..=11 {
+    for index in 2..=11 {
         assert_eq!(fs::read(dir.file(&format!("budget.bgt.bak.{index}"))).unwrap(), format!("v{index}").as_bytes());
     }
     bgt::save_file(&path, "v13").unwrap();
     assert_eq!(fs::read(dir.file("budget.bgt.bak.12")).unwrap(), b"v12", "a gap left by pruning is not reused");
-    assert!(!dir.file("budget.bgt.bak.3").exists());
+    assert!(!dir.file("budget.bgt.bak.2").exists());
+    assert!(dir.file("budget.bgt.bak.3").exists());
     for other in ["budget.bgt.bak.old", "budget.bgt.bak.1a", "other.bgt.bak", "budget.bgt.backup"] {
         assert_eq!(fs::read(dir.file(other)).unwrap(), b"keep");
     }
@@ -188,7 +266,7 @@ fn quick_saves_never_erase_the_version_from_before_them() {
     }
 
     assert_eq!(fs::read(dir.file("budget.bgt.bak")).unwrap(), b"last good version");
-    assert_eq!(fs::read_to_string(dir.file("budget.bgt.baklog")).unwrap().lines().count(), bgt::MAX_BACKUPS);
+    assert_eq!(fs::read_to_string(dir.file("budget.bgt.baklog")).unwrap().lines().count(), bgt::MAX_BACKUPS + 1);
 }
 
 /// Backups dated one to five days ago, each the first of its day, outlast any number of saves today;
@@ -216,7 +294,7 @@ fn the_first_backup_of_each_recent_day_outlasts_the_count_limit() {
     }
     assert!(!dir.file("budget.bgt.bak.1").exists(), "a second backup of one day is not protected");
     let log = fs::read_to_string(dir.file("budget.bgt.baklog")).unwrap();
-    assert_eq!(log.lines().count(), bgt::MAX_BACKUPS);
+    assert_eq!(log.lines().count(), bgt::MAX_BACKUPS + 6);
 }
 
 /// Older than the protected days, the count limit alone applies: the app's folder does not grow forever.
@@ -299,11 +377,10 @@ fn a_backup_made_by_hand_is_never_pruned() {
 
     assert_eq!(fs::read(dir.file("home.bgt.bak")).unwrap(), b"my own copy");
     // the app's own backups are .bak.1 .. .bak.12 (v0 .. v11); the first of today and the newest
-    // nine are kept
+    // ten are kept
     assert_eq!(fs::read(dir.file("home.bgt.bak.1")).unwrap(), b"v0");
     assert!(!dir.file("home.bgt.bak.2").exists());
-    assert!(!dir.file("home.bgt.bak.3").exists());
-    for index in 4..=12 {
+    for index in 3..=12 {
         assert_eq!(fs::read(dir.file(&format!("home.bgt.bak.{index}"))).unwrap(), format!("v{}", index - 1).as_bytes());
     }
     for other in ["home.bgt.bak.old", "home.bgt.bak.1a", "home.bgt.backup", "other.bgt.bak"] {
@@ -322,9 +399,34 @@ fn the_backup_log_names_exactly_the_backups_this_app_kept() {
     }
 
     let log = fs::read_to_string(dir.file("budget.bgt.baklog")).unwrap();
-    let want: Vec<String> = std::iter::once("budget.bgt.bak".to_string()).chain((3..=11).map(|index| format!("budget.bgt.bak.{index}"))).collect();
-    assert_eq!(log.lines().collect::<Vec<_>>(), want);
-    assert_eq!(log.lines().count(), bgt::MAX_BACKUPS);
+    let want: Vec<String> = std::iter::once("budget.bgt.bak".to_string()).chain((2..=11).map(|index| format!("budget.bgt.bak.{index}"))).collect();
+    let listed: Vec<_> = log.lines().map(|line| {
+        let (hash, name) = line.strip_prefix("v2\t").unwrap().split_once('\t').unwrap();
+        assert_eq!(hash.len(), 64);
+        name
+    }).collect();
+    assert_eq!(listed, want);
+    assert_eq!(log.lines().count(), bgt::MAX_BACKUPS + 1);
+}
+
+#[test]
+fn manual_replacements_and_filename_only_legacy_backups_survive_cleanup() {
+    let dir = TestDir::new();
+    let path = dir.file("budget.bgt");
+    fs::write(&path, b"v0").unwrap();
+    let legacy = dir.file("budget.bgt.bak");
+    fs::write(&legacy, b"legacy copy").unwrap();
+    fs::write(dir.file("budget.bgt.baklog"), b"budget.bgt.bak\n").unwrap();
+    bgt::save_file(&path, "v1").unwrap();
+    bgt::save_file(&path, "v2").unwrap();
+    let edited = dir.file("budget.bgt.bak.2");
+    fs::write(&edited, b"xx").unwrap(); // Same length as the original v1.
+    for n in 3..=bgt::MAX_BACKUPS * 2 {
+        bgt::save_file(&path, &format!("v{n}")).unwrap();
+    }
+    assert_eq!(fs::read(edited).unwrap(), b"xx");
+    assert_eq!(fs::read(legacy).unwrap(), b"legacy copy");
+    assert!(!dir.file("budget.bgt.bak.3").exists());
 }
 
 #[test]
@@ -365,7 +467,7 @@ fn pruning_never_removes_a_directory_named_like_a_backup() {
     fs::write(&path, b"v0").unwrap();
     fs::create_dir(dir.file("budget.bgt.bak")).unwrap();
 
-    for n in 1..=bgt::MAX_BACKUPS + 1 {
+    for n in 1..=bgt::MAX_BACKUPS + 2 {
         bgt::save_file(&path, &format!("v{n}")).unwrap();
     }
 

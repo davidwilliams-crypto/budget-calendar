@@ -5,6 +5,7 @@ edition = "2021"
 description = "Engine of the Budget Calendar port: dates, model, .bgt file format, scheduler, balances"
 
 [dependencies]
+blake2 = { version = "0.11", default-features = false }
 blowfish = "0.9"
 cipher = "0.4"
 serde = { version = "1", features = ["derive"] }

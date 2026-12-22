@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.14.0] - 2026-12-21
+
+A full review of the Windows app, the phone app, the sync service and the shared calculations. It also brings back the fixes from 0.11.3 to 0.11.6, which 0.12.0 and 0.13.0 were built without.
+
+- **Past transactions stay put.** Changing a payment from a date onward no longer drops, renames or re-prices an earlier transaction, moves a month's payment out of the calendar or pays a loan past what is owed. A change that cannot keep the past as it was is refused.
+- **Unsaved work is safer on Windows.** Two windows on one budget each keep their own recovery copy. Escape no longer throws away a form you have changed. Choosing Save changes before reopening a shared budget keeps the edit you just saved. Saving works on simple drives, such as some USB sticks, that cannot keep every file detail.
+- **End a payment.** Right-click a transaction and choose **End payment after this date…** to stop a payment and keep its history. On the phone, Delete offers "this date and later". Payments that have run out are marked **Ended** and have their own filter.
+- **Balances and warnings.** Click a day's balance to set it. **View → Low balance warning…** sets the limit below which a day is marked.
+- **Exact filters.** Filtering by a payment or category from a menu finds only that name, not every name that contains it. Disabled payments no longer count in a search total, and Money in and Money out add up the same way as on the phone.
+- **Reports.** Differences have the same sign in both columns, the printed calendar is landscape, a long name no longer pushes Friday and Saturday off the page, and a month that fits on one page is no longer split over two.
+- **A phone form that says what it will do.** Before saving, the form lists the dates that move, appear or go. An amount you type applies to the date you opened, a one-time entry is edited as a whole, a corrected entry moved to another date counts once, and amounts accept thousands commas. Messages appear in the form instead of behind it.
+- **More on the phone's Today.** It shows when the balance was last set, with Update beside it, and lists recent bills nobody has marked paid. Days that close below zero are tinted.
+- **Phone settings and navigation.** The app follows the phone's dark setting, Back moves between tabs, and Settings has Change password and a list of waiting invitations.
+- **No more dead ends in sync.** A change the service refuses can be discarded instead of blocking every later one. A household that was never created can be dropped. Unsent changes stay with their household when you switch, and work for a household you were removed from can be exported.
+- **After a service backup is restored,** devices with a newer version ask which one everyone should have. Before, sync could stop with an error or replace other people's changes.
+- **Mistyped years are caught.** An edit that would make a shared budget impossible to open, such as a start date in 1026, is refused.
+- **Sync service.** It stores each budget once instead of twice, counts only failed sign-ins toward the limit, supports a reverse proxy of your own (`BUDGET_TRUSTED_PROXY=forwarded-for`), and its health check looks at the database. Back up the database before updating: the first start shrinks older records.
+- **Command line.** `budget-gui.exe --help` lists the options. Before, it opened the last budget instead.
+- **Releases.** The archive script refuses a branch that lacks published fixes, and one command runs every release check.
+
+## [0.13.0] - 2026-12-15
+
+- **Protect a Windows budget.** File → Save encrypted as… creates a password-protected file and switches to it after a successful save. The original file and its older backups keep their existing protection.
+- **Safer saving and recovery.** Saves check for changes on disk before replacing a file. The newest ten backups and the first copy of each of the last 30 days are kept. Cleanup leaves edited copies and backups from earlier versions alone.
+- **Clearer desktop controls.** Compact windows show the current file or household and its sync status. Escape clears a focused search, switching budgets resets filters, and the date picker waits for a completed year.
+- **More accurate reports.** Month-by-month reports show small amounts when cents are enabled. Spreadsheet totals exclude disabled entries and balance corrections and remain readable in viewers that ignore formulas.
+- **Easier phone editing.** Today shows the starting balance action and can show more upcoming entries. Calendar navigation, keyboard focus, contrast and small-screen dialogs are improved. Closing an edited form asks before discarding the draft.
+- **Review before replacing changes.** The phone shows which entries, notes and balances would change during a restore or sync conflict. Undo keeps unrelated changes from another device.
+- **Protected offline work.** Phones encrypt pending changes, conflict copies and undo history in device storage. Sync checks the signed-in account and verifies the exact edit before removing it from the queue. The Windows app recovers an interrupted household cache update.
+- **Household access.** Creating a household saves its wrapped passcode with the budget. Passcode changes require proof of access. The phone verifies access before showing the recovery key, and Windows asks for confirmation before copying it. Standalone exports from shared budgets default to password protection.
+- Incomplete files, oversized schedules and invalid service replies produce clearer errors. The release updates desktop dependencies and requires Node.js 24.24.0 or later in the 24.x series for hosting. Development mode is restricted to local testing.
+- Local release archives now find build manifests in both Cargo directory layouts and refuse conflicting copies.
+
+## [0.12.0] - 2026-11-27
+
+- The mobile calendar has previous and next month controls and a readable closing balance for the selected day. Wider screens also show balances throughout the month grid.
+- Today groups upcoming entries by date. Tap the 31-day low to inspect that day or add an entry beside the list. Routine sync status now sits beside the household name.
+- The entry editor starts with the date being edited and the scope of the change. One-time entries open a shorter form, and recurring schedules appear when selected.
+
+## [0.11.2] - 2026-11-17
+
+A new look from the Framer Remix design system, in the app and in the installer.
+
+- **New palette:** the window is true black in the dark theme and white in the light one, with grey steps for cards, hovers and past days. Text is pure white or black, and secondary text is a neutral grey instead of slate blue.
+- **One blue, one lime:** **New payment** and the other main buttons are black on electric blue and turn white (dark theme) or black (light theme) under the pointer. Today is marked in lime, with a black day number. Links, focus rings and selection use the same blue, in a darker shade on white so it stays readable.
+- **Softer shapes:** cards and dialogs have rounder 18 px corners, buttons 8 px and fields 10 px. Fields and switches have a clearer grey outline.
+- **Custom colours still win:** a `.budgetrc` that sets its own colours keeps them, as before.
+- **Installer:** setup is now white on black, with new artwork of the month grid and today in lime. If Budget Calendar is already installed, setup says **Update Budget Calendar**, names the old and new versions, keeps the existing folder and skips the folder page. Headings are in sentence case.
+
 ## [0.11.6] - 2026-11-15
 
 Shared budgets check for changes without downloading the whole budget each time.

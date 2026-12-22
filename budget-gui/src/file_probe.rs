@@ -75,7 +75,7 @@ impl Default for FileProbes {
 impl FileProbes {
     pub fn with_probe(probe: impl Fn(&Path) -> FileStatus + Send + Sync + 'static) -> FileProbes {
         let (tx, rx) = channel();
-        FileProbes { probe: Arc::new(probe), reader: Arc::new(|path: &Path| std::fs::read(path)), cache: HashMap::new(), pending: HashMap::new(), next_probe: 0, tx, rx, waker: Arc::default() }
+        FileProbes { probe: Arc::new(probe), reader: Arc::new(budget_core::bgt::read_file_bytes), cache: HashMap::new(), pending: HashMap::new(), next_probe: 0, tx, rx, waker: Arc::default() }
     }
 
     /// Reads files with `reader` instead of `std::fs::read`.

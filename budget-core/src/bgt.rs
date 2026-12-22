@@ -5,12 +5,43 @@ use crate::crypto::{xor_line, LineCipher, HEADER_BLOWFISH, HEADER_XOR};
 use crate::date::{is_leap, DATE_MAX};
 use crate::javafmt::{java_double, parse_double, parse_int};
 use crate::model::*;
+use blake2::{Blake2s256, Digest};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const EOD_PREFIX: &str = "## END-OF-DATA; line_no=";
 const EOD_TRAILER: &str = " ##";
 /// Upper bound for a loaded payment count (a daily schedule up to year 9999).
 const MAX_N_PAYS: i32 = 4_000_000;
+/// Enough for the maximum supported encrypted envelope, including its Base64 overhead.
+pub const MAX_FILE_BYTES: usize = crate::sealed::MAX_ENVELOPE_BYTES;
+const MAX_FILE_PAYMENTS: usize = 100_000;
+const MAX_FIELDS: usize = 100_000;
+const MAX_LOAD_LOG: usize = 64 * 1024;
+
+/// Bound both the initial allocation and the actual stream. Metadata alone is
+/// insufficient on a network share or when a sync client grows a file mid-read.
+pub fn read_limited(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    let too_large = || Error::new(ErrorKind::InvalidData, "This file exceeds the supported size limit.");
+    let check = |meta: std::fs::Metadata| {
+        if meta.is_dir() { return Err(Error::from(ErrorKind::IsADirectory)); }
+        if !meta.is_file() { return Err(Error::new(ErrorKind::InvalidInput, "Choose a regular file.")); }
+        if meta.len() > limit as u64 { return Err(too_large()); }
+        Ok(())
+    };
+    check(std::fs::metadata(path)?)?;
+    let file = std::fs::File::open(path)?;
+    check(file.metadata()?)?;
+    let mut bytes = Vec::new();
+    file.take((limit as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > limit { return Err(too_large()); }
+    Ok(bytes)
+}
+
+pub fn read_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_limited(path, MAX_FILE_BYTES)
+}
 
 /// Deliberate deviation: clamp a loaded date to `0..=DATE_MAX` so the calendar arithmetic cannot
 /// overflow.
@@ -111,7 +142,7 @@ pub fn decode_description(s: &str) -> String {
 /// Java `StringTokenizer(line, ",")`: empty tokens are skipped; every token is trimmed.
 fn tokens(line: &str) -> Vec<&str> {
     // an all-blank token (the ` ` the saver puts before the options) is a token; only `,,` is skipped
-    line.split(',').filter(|t| !t.is_empty()).map(str::trim).collect()
+    line.split(',').filter(|t| !t.is_empty()).map(str::trim).take(MAX_FIELDS + 1).collect()
 }
 
 /// Whether `date` (yyyymmdd, year 0 or later) is a day of the Gregorian calendar, leap days included.
@@ -126,7 +157,20 @@ fn is_real_day(date: i32) -> bool {
     (1..=days).contains(&d)
 }
 
-fn parse_options(p: &mut Payment, toks: &[&str]) -> Result<(), String> {
+/// The legacy format updates notes, flags and colours by date, but amounts
+/// intentionally preserve duplicates. Index each list while loading so a long
+/// history, including one spread over several adjustment lines, stays linear.
+#[derive(Default)]
+struct OptionIndex {
+    notes: HashMap<i32, usize>,
+    flags: HashMap<i32, usize>,
+    colours: HashMap<i32, usize>,
+    fields: usize,
+}
+
+fn parse_options(p: &mut Payment, toks: &[&str], index: &mut OptionIndex) -> Result<(), String> {
+    index.fields += toks.len();
+    if index.fields > MAX_FIELDS { return Err("Too many dated options in one entry.".into()); }
     for &tok in toks {
         if tok.is_empty() { continue; }
         if let Some(rest) = tok.strip_prefix('$') {
@@ -146,14 +190,38 @@ fn parse_options(p: &mut Payment, toks: &[&str]) -> Result<(), String> {
         let c = tok[8..].chars().next().unwrap();
         let rest = &tok[8 + c.len_utf8()..];
         match c {
-            ';' | '#' | '^' => p.set_flag(date, c),
-            '=' => { let t = rest.trim(); if !t.is_empty() { p.set_note(date, Some(&decode_description(t))); } }
+            ';' | '#' | '^' => {
+                let at = *index.flags.entry(date).or_insert_with(|| {
+                    p.flag.push(PaymentFlag { date, value: c });
+                    p.flag.len() - 1
+                });
+                p.flag[at].value = c;
+            }
+            '=' => {
+                let note = rest.trim();
+                if !note.is_empty() {
+                    let at = *index.notes.entry(date).or_insert_with(|| {
+                        p.note.push(Note { date, note: String::new() });
+                        p.note.len() - 1
+                    });
+                    p.note[at].note = decode_description(note);
+                }
+            }
             ':' => p.add_custom_amount(date, parse_double(rest)?),
             '&' => {
                 // -1 removes (as in the original); anything else is kept to 24-bit RGB so the
                 // saved `{:x}` stays readable (a negative value would be written as 8 digits).
                 let c = i32::from_str_radix(rest, 16).map_err(|e| e.to_string())?;
-                p.set_hilighting(date, if c == -1 { -1 } else { c & 0xFF_FFFF });
+                if c == -1 {
+                    // Compact once after the last line. A later re-add belongs at the end.
+                    if let Some(at) = index.colours.remove(&date) { p.hilighting[at].bg_color = -1; }
+                } else {
+                    let at = *index.colours.entry(date).or_insert_with(|| {
+                        p.hilighting.push(Hilight { date, bg_color: 0 });
+                        p.hilighting.len() - 1
+                    });
+                    p.hilighting[at].bg_color = c & 0xFF_FFFF;
+                }
             }
             _ => return Err(format!("Invalid option: '{tok}'")),
         }
@@ -238,7 +306,8 @@ fn parse_payment(mut first: &str, toks: &[&str], id: i32, today: i32, log: &mut 
         else { p.set_end_mode(END_MODE_DATE); }
     }
     p.image_path = Some(decode_description(fields.text("image_path")?));
-    parse_options(&mut p, fields.0.as_slice()).map_err(in_field("opts"))?;
+    parse_options(&mut p, fields.0.as_slice(), &mut OptionIndex::default()).map_err(in_field("opts"))?;
+    p.hilighting.retain(|h| h.bg_color != -1);
     Ok(p)
 }
 
@@ -264,6 +333,9 @@ enum Mode<'a> { Plain, Xor(&'a str), Blowfish(Box<LineCipher>) }
 /// Parse the text of a `.bgt` file. `today` seeds new payments' default dates; `password` is used
 /// only when the first line is an encryption header (a plain file ignores it, like the original).
 pub fn load_str(text: &str, today: i32, password: Option<&str>) -> Result<Loaded, Box<Loaded>> {
+    if text.len() > MAX_FILE_BYTES && text.chars().take(MAX_FILE_BYTES + 1).count() > MAX_FILE_BYTES {
+        return Err(Box::new(Loaded { log: "This budget exceeds the supported size limit.".into(), ..Default::default() }));
+    }
     let text = strip_bom(text);
     if logical_lines(text).any(|l| l.starts_with(crate::sealed::HEADER)) {
         let fail = |log: String| Box::new(Loaded { log, ..Default::default() });
@@ -288,6 +360,7 @@ pub fn load_str(text: &str, today: i32, password: Option<&str>) -> Result<Loaded
 fn load_with(text: &str, today: i32, password: Option<&str>, legacy_key: bool) -> Result<Loaded, Box<Loaded>> {
     let mut r = Loaded { version: "1".into(), ..Default::default() };
     let mut adjustments = Payment::new(today);
+    let mut index = OptionIndex::default();
     let mut errors = 0;
     let mut line_no = 0;
     let mut next_id = 1;
@@ -296,6 +369,19 @@ fn load_with(text: &str, today: i32, password: Option<&str>, legacy_key: bool) -
     let mut ended = false;
     for raw_line in logical_lines(text) {
         line_no += 1;
+        if ended {
+            if !raw_line.trim().is_empty() && (!matches!(mode, Mode::Plain) || !raw_line.starts_with('#') || raw_line.starts_with(EOD_PREFIX)) {
+                r.log.push_str("This file has extra data after its end marker. Open a complete backup instead.\n");
+                errors += 1;
+                break;
+            }
+            continue;
+        }
+        if r.log.len() > MAX_LOAD_LOG || errors >= 100 {
+            r.log.push_str("Too many file errors. Check the format or restore a complete backup.\n");
+            errors += 1;
+            break;
+        }
         if line_no == 1 {
             if raw_line == HEADER_XOR {
                 mode = match password { Some(p) => Mode::Xor(p), None => Mode::Plain };
@@ -321,15 +407,16 @@ fn load_with(text: &str, today: i32, password: Option<&str>, legacy_key: bool) -
         if line.is_empty() || line.starts_with('#') {
             if let Some(rest) = line.strip_prefix(EOD_PREFIX) {
                 ended = true;
-                match rest.find(EOD_TRAILER).and_then(|i| rest[..i].parse::<i32>().ok()) {
-                    Some(n) if n == line_no => break,
+                match rest.trim_end().strip_suffix(EOD_TRAILER).and_then(|n| n.parse::<i32>().ok()) {
+                    Some(n) if n == line_no => continue,
                     Some(n) => {
                         r.log.push_str(&format!("mismatched number of read lines! line_no={line_no}, file_line_no={n}\n"));
                         errors += 1;
                         break;
                     }
                     None => {
-                        r.log.push_str(&format!("misformed end-of-data line: line_no={line_no}, text:'{line}'\n"));
+                        let shown = &line[..line.floor_char_boundary(512)];
+                        r.log.push_str(&format!("misformed end-of-data line: line_no={line_no}, text:'{shown}'\n"));
                         errors += 1;
                         break;
                     }
@@ -338,31 +425,43 @@ fn load_with(text: &str, today: i32, password: Option<&str>, legacy_key: bool) -
             continue;
         }
         let toks = tokens(line);
+        if toks.len() > MAX_FIELDS {
+            r.log.push_str(&format!("({line_no}): Too many options on a single line.\n"));
+            errors += 1;
+            break;
+        }
         let Some(&first) = toks.first() else { continue };
         has_data = true;
         let res = match first {
-            ":" => parse_options(&mut adjustments, &toks[1..]).map_err(in_field("opts")),
+            ":" => parse_options(&mut adjustments, &toks[1..], &mut index).map_err(in_field("opts")),
             "=" => { if let Some(t) = toks.get(1) { r.notes = decode_description(t); } Ok(()) }
             "v" => { if let Some(t) = toks.get(1) { r.version = decode_description(t); } Ok(()) }
             _ => {
+                if r.payments.len() >= MAX_FILE_PAYMENTS {
+                    r.log.push_str("This budget contains too many payments.\n");
+                    errors += 1;
+                    break;
+                }
                 let p = parse_payment(first, &toks[1..], next_id, today, &mut r.log, line_no);
                 // the original increments the id right after the amount parses
                 if !matches!(&p, Err(e) if e.field == "amount" || e.field == "loan amount") { next_id += 1; }
                 p.map(|p| r.payments.push(p))
             }
         };
-        if let Err(FieldError { field, message }) = res {
+        if let Err(FieldError { field, mut message }) = res {
+            if message.len() > 512 { message.truncate(message.floor_char_boundary(512)); message.push('…'); }
             r.log.push_str(&format!("({line_no}): Invalid data for '{field}'\nException: {message}\n"));
             errors += 1;
         }
     }
+    adjustments.hilighting.retain(|h| h.bg_color != -1);
     r.adjustments = Some(adjustments);
     if errors != 0 {
         r.log.push_str("failed");
         return Err(Box::new(r));
     }
     // A budget always has its header lines, even with no payments: nothing at all is a damaged file.
-    if !has_data && !ended {
+    if !has_data {
         r.log = "This file is empty, so it holds no budget.".into();
         return Err(Box::new(r));
     }
@@ -380,9 +479,23 @@ pub fn latin1_encode(s: &str) -> Vec<u8> {
     s.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect()
 }
 
+/// The text of a budget file. The format is ISO-8859-1 and the app writes plain ASCII with entities,
+/// but Notepad saves an edited file as UTF-8, with or without a byte-order mark. Read as ISO-8859-1,
+/// each accented letter would turn into two wrong ones and be saved that way. Accented ISO-8859-1 text, and the
+/// legacy 0xFE and 0xFF bytes, are practically never valid UTF-8, so valid UTF-8 is taken as such.
+/// An encrypted file without a mark keeps its bytes.
+pub fn decode_text(bytes: &[u8]) -> String {
+    if !bytes.is_ascii() {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            if text.starts_with('\u{feff}') || !is_encrypted_text(text) { return text.to_string(); }
+        }
+    }
+    latin1_decode(bytes)
+}
+
 pub fn load_file(path: &Path, today: i32, password: Option<&str>) -> Result<Loaded, Box<Loaded>> {
-    match std::fs::read(path) {
-        Ok(b) => load_str(&latin1_decode(&b), today, password),
+    match read_file_bytes(path) {
+        Ok(b) => load_str(&decode_text(&b), today, password),
         Err(e) => Err(Box::new(Loaded { log: format!("unable to open '{}' file.\nException: {e}\nfailed", path.display()), ..Default::default() })),
     }
 }
@@ -441,6 +554,12 @@ pub(crate) fn save_str_with_entropy(payments: &[Payment], adjustments: &Payment,
 }
 
 fn plain_str(payments: &[Payment], adjustments: &Payment, notes: &str) -> Result<String, String> {
+    if payments.len() > MAX_FILE_PAYMENTS { return Err("This budget contains too many payments.".into()); }
+    for p in payments.iter().chain(std::iter::once(adjustments)) {
+        if p.opt.len() + p.note.len() + p.flag.len() + p.hilighting.len() + 10 > MAX_FIELDS {
+            return Err("This entry contains too many dated options to save safely.".into());
+        }
+    }
     for p in payments { check_finite(&p.description, p)?; }
     check_finite("balance adjustments", adjustments)?;
     let mut out = String::new();
@@ -452,6 +571,7 @@ fn plain_str(payments: &[Payment], adjustments: &Payment, notes: &str) -> Result
     for p in payments { line(payment_line(p), &mut out); }
     n += 1;
     out.push_str(&format!("{EOD_PREFIX}{n}{EOD_TRAILER}"));
+    if out.len() > MAX_FILE_BYTES { return Err("This budget exceeds the supported file size limit.".into()); }
     Ok(out)
 }
 
@@ -471,9 +591,20 @@ fn sibling(path: &Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// Create a new, uniquely named file beside `path` to stage a replacement of it.
 fn create_temp(path: &Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
-    use std::fs::{self, OpenOptions};
+    use std::fs;
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -482,7 +613,7 @@ fn create_temp(path: &Path) -> std::io::Result<(std::path::PathBuf, std::fs::Fil
     loop {
         let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let candidate = sibling(path, &format!(".tmp.{}.{id}", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match create_private(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists || fs::symlink_metadata(&candidate).is_ok() => continue,
             Err(error) => return Err(error),
@@ -523,20 +654,76 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// Skip byte-identical saves; otherwise stage a complete file and retain the prior `.bak[.N]`, which
-/// is logged in `<name>.baklog` so that only backups this app made are ever pruned.
+const CHANGED_ON_DISK: &str = "The budget file changed on disk. Use Save as to keep your edits in a separate file, or reopen it to load the other changes.";
+
+/// A new file must never replace another application's file between checking
+/// for a free name and publishing the staged contents.
+#[cfg(windows)]
+fn publish_new(staged: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn MoveFileW(from: *const u16, to: *const u16) -> i32; }
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut text: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if text.contains(&0) { return Err(std::io::ErrorKind::InvalidInput.into()); }
+        text.push(0);
+        Ok(text)
+    }
+    let from = wide(staged)?;
+    let to = wide(path)?;
+    // SAFETY: both arguments are live NUL-terminated UTF-16 strings. MoveFileW
+    // fails if the destination already exists and both paths share a directory.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new(staged: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(staged, path)?;
+    let _ = std::fs::remove_file(staged);
+    Ok(())
+}
+
+fn existing_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match read_file_bytes(path) {
+        Ok(old) => Ok(Some(old)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("File Save: cannot read original: {error}")),
+    }
+}
+
+/// Skip byte-identical saves. Otherwise stage a complete file and retain the
+/// previous version as a backup. Pruning only touches logged backup names.
 pub fn save_file(path: &Path, content: &str) -> Result<(), String> {
-    use std::fs::{self, OpenOptions};
+    let original = existing_file(path)?;
+    save_staged(path, content, original.as_deref())
+}
+
+/// The desktop records the bytes it opened or confirmed in Save as. None means
+/// an unused destination. A deleted file can be recreated without overwriting.
+pub fn save_if_unchanged(path: &Path, content: &str, expected: Option<&[u8]>) -> Result<(), String> {
+    let original = existing_file(path)?;
+    if original.is_some() && original.as_deref() != expected { return Err(CHANGED_ON_DISK.into()); }
+    save_staged(path, content, original.as_deref())
+}
+
+fn save_staged(path: &Path, content: &str, original: Option<&[u8]>) -> Result<(), String> {
+    save_staged_with(path, content, original, |from, to| std::fs::rename(from, to))
+}
+
+/// `replace` puts the finished file in place of the budget; tests stand in other kinds of drive.
+fn save_staged_with(path: &Path, content: &str, original: Option<&[u8]>, replace: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+    use std::fs;
     use std::io::{ErrorKind, Write};
 
     let path = &*save_target(path);
+    if content.len() > MAX_FILE_BYTES && content.chars().take(MAX_FILE_BYTES + 1).count() > MAX_FILE_BYTES {
+        return Err("File Save: budget exceeds the supported file size limit.".into());
+    }
     let bytes = latin1_encode(content);
-    let original = match fs::read(path) {
-        Ok(old) if old == bytes => return Ok(()),
-        Ok(old) => Some(old),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("File Save: cannot read original: {error}")),
-    };
+    if original == Some(bytes.as_slice()) { return Ok(()); }
 
     let (temp_path, mut temp_file) = create_temp(path).map_err(|error| format!("File Save: cannot create temporary file: {error}"))?;
     let original_meta = original.as_ref().and_then(|_| fs::metadata(path).ok());
@@ -558,7 +745,7 @@ pub fn save_file(path: &Path, content: &str) -> Result<(), String> {
             let mut backup = loop {
                 let suffix = if index == 0 { ".bak".to_string() } else { format!(".bak.{index}") };
                 let candidate = sibling(path, &suffix);
-                match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                match create_private(&candidate) {
                     Ok(file) => { backup_path = Some(candidate.clone()); break file }
                     // Windows may return AccessDenied for an existing directory.
                     Err(error) if error.kind() == ErrorKind::AlreadyExists || fs::symlink_metadata(&candidate).is_ok() => {
@@ -568,21 +755,48 @@ pub fn save_file(path: &Path, content: &str) -> Result<(), String> {
                 }
             };
             keep_permissions(&backup, original_meta.as_ref());
-            backup.write_all(&old).map_err(|error| format!("File Save: cannot write backup: {error}"))?;
+            backup.write_all(old).map_err(|error| format!("File Save: cannot write backup: {error}"))?;
             backup.flush().map_err(|error| format!("File Save: cannot flush backup: {error}"))?;
             backup.sync_all().map_err(|error| format!("File Save: cannot sync backup: {error}"))?;
         }
 
-        // Same-directory rename replaces the destination atomically on supported filesystems.
-        fs::rename(&temp_path, path).map_err(|error| format!("File Save: cannot replace original: {}", friendly_io_error(&error)))
+        if let Some(old) = original {
+            // The backup itself can take time on a network share. Lock the current
+            // file and compare the actual bytes again immediately before replacing it.
+            use std::io::Read;
+            let mut current = fs::File::open(path).map_err(|_| CHANGED_ON_DISK)?;
+            // Some network and virtual drives have no locks at all: only a lock someone holds is a refusal.
+            if let Err(fs::TryLockError::WouldBlock) = current.try_lock() {
+                return Err("This file is in use. Try again, or use Save as to keep a separate copy.".into());
+            }
+            if current.metadata().map_err(|_| CHANGED_ON_DISK)?.len() != old.len() as u64 {
+                return Err(CHANGED_ON_DISK.into());
+            }
+            let mut buffer = [0u8; 16 * 1024];
+            for chunk in old.chunks(buffer.len()) {
+                let part = &mut buffer[..chunk.len()];
+                current.read_exact(part).map_err(|_| CHANGED_ON_DISK)?;
+                if part != chunk { return Err(CHANGED_ON_DISK.into()); }
+            }
+            if current.read(&mut buffer[..1]).map_err(|_| CHANGED_ON_DISK)? != 0 { return Err(CHANGED_ON_DISK.into()); }
+            // NTFS replaces a file that is still open here. FAT, exFAT and many network drives do not,
+            // so there the file is let go first. A refused attempt changes nothing.
+            replace(&temp_path, path).or_else(|_| { drop(current); replace(&temp_path, path) })
+                .map_err(|error| format!("File Save: cannot replace original: {}", friendly_io_error(&error)))
+        } else {
+            publish_new(&temp_path, path).map_err(|error| {
+                if error.kind() == ErrorKind::AlreadyExists { CHANGED_ON_DISK.into() }
+                else { format!("File Save: cannot create budget: {}", friendly_io_error(&error)) }
+            })
+        }
     })();
     if result.is_err() {
         // Only this invocation's create_new temporary file and its own backup belong to us; the
         // original is untouched, so a backup of it would only pile up on every retry.
         let _ = fs::remove_file(&temp_path);
         if let Some(b) = &backup_path { let _ = fs::remove_file(b); }
-    } else if let Some(name) = backup_path.as_deref().and_then(Path::file_name).and_then(|n| n.to_str()) {
-        record_backup(path, name);
+    } else if let (Some(old), Some(name)) = (original, backup_path.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())) {
+        record_backup(path, name, old);
     }
     result
 }
@@ -606,6 +820,8 @@ pub struct Backup {
 /// The backups beside `path`, newest first. Only regular files are listed, whoever made them, and
 /// listing changes nothing.
 pub fn list_backups(path: &Path) -> Vec<Backup> {
+    // A save through a symbolic link puts its backups beside the real file.
+    let path = &*save_target(path);
     let mut found: Vec<(u64, Backup)> = existing_backups(path).into_iter().filter_map(|(index, path)| {
         let meta = std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
         Some((index, Backup { path, modified: meta.modified().ok(), size: meta.len() }))
@@ -649,26 +865,62 @@ fn strip_file_name_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
     Some(rest.as_str())
 }
 
-/// `<budget file name>.baklog`: the backups this app made beside a budget, one file name per line,
-/// oldest first. Only logged names are ever removed, so a backup made by hand is never touched.
+/// Only the backup log is versioned. The budget and its backups stay byte-compatible.
 fn backup_log_path(path: &Path) -> std::path::PathBuf {
     sibling(path, ".baklog")
 }
 
-/// The backup names in the log, oldest first. A missing log lists nothing. `None` means the log file
-/// exists but is not a log of this budget (or is empty), so it belongs to the user: it is then
-/// neither trusted nor overwritten.
-fn logged_backups(path: &Path) -> Option<Vec<String>> {
-    let text = match std::fs::read_to_string(backup_log_path(path)) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(_) => return None,
-    };
+struct LoggedBackup {
+    name: String,
+    digest: String,
+}
+
+/// Refuse malformed, duplicated, redirected or unrelated logs. The old
+/// filename-only format cannot distinguish a hand-made replacement from a
+/// backup. Keep those copies available for Restore and start tracking new ones.
+fn logged_backups(path: &Path) -> Option<(Vec<LoggedBackup>, Option<Vec<u8>>)> {
+    let log = backup_log_path(path);
+    match std::fs::symlink_metadata(&log) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some((Vec::new(), None)),
+        Ok(meta) if meta.is_file() => {}
+        _ => return None,
+    }
+    let bytes = read_limited(&log, 256 * 1024).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
     let budget = path.file_name()?.to_str()?;
-    let names: Option<Vec<String>> = text.lines().filter(|line| !line.is_empty())
-        .map(|line| backup_index(budget, line).map(|_| line.to_string()))
-        .collect();
-    names.filter(|names| !names.is_empty())
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    let mut version = None;
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let record = line.strip_prefix("v2\t").and_then(|line| line.split_once('\t'));
+        let new_format = record.is_some();
+        if *version.get_or_insert(new_format) != new_format { return None; }
+        let name = record.map_or(line, |(_, name)| name);
+        let index = backup_index(budget, name)?;
+        if !seen.insert(index) { return None; }
+        if let Some((digest, _)) = record {
+            if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+            entries.push(LoggedBackup { name: name.into(), digest: digest.into() });
+        }
+    }
+    version?;
+    Some((entries, Some(bytes)))
+}
+
+/// Publish the inventory before deleting anything. A failed update leaves
+/// extra copies on disk. Never replace an unrelated new file at this path.
+fn update_backup_log(path: &Path, previous: Option<&[u8]>, text: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let (temp, mut file) = create_temp(path)?;
+    let written = file.write_all(text).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| match previous {
+        None => publish_new(&temp, path),
+        Some(old) if is_regular_file(path) && read_limited(path, 256 * 1024)? == old => std::fs::rename(&temp, path),
+        _ => Err(std::io::Error::other("Backup log changed on disk.")),
+    });
+    if result.is_err() { let _ = std::fs::remove_file(temp); }
+    result
 }
 
 /// File names compare as the file system does: ignoring case on Windows.
@@ -708,50 +960,89 @@ fn local_day(time: std::time::SystemTime, offset: i64) -> Option<i64> {
     Some((i64::try_from(seconds).ok()? + offset).div_euclid(86_400))
 }
 
-/// Which of the logged backups to remove, by position. `days` holds each backup's calendar day,
-/// oldest backup first. The oldest go until `MAX_BACKUPS` remain, except the first backup of each
-/// of the last `BACKUP_DAYS` days, which stays and counts towards the limit.
+/// Keep both the latest saves and the first backup of each recent day.
 fn backups_to_prune(days: &[Option<i64>], today: i64) -> Vec<usize> {
-    let excess = days.len().saturating_sub(MAX_BACKUPS);
-    let mut first_of_day = std::collections::HashSet::new();
+    let older = days.len().saturating_sub(MAX_BACKUPS);
+    let mut first_of_day = HashSet::new();
     let mut prune = Vec::new();
-    for (i, day) in days.iter().enumerate() {
-        let recent = day.is_some_and(|day| today - day < BACKUP_DAYS as i64);
-        if recent && first_of_day.insert(*day) { continue; }
-        if prune.len() < excess { prune.push(i); }
+    for (i, day) in days.iter().take(older).enumerate() {
+        let Some(day) = *day else { continue };
+        if today - day < BACKUP_DAYS as i64 && first_of_day.insert(day) { continue; }
+        prune.push(i);
     }
     prune
 }
 
-/// Log `backup`, a file name just created beside `path`, then delete what `backups_to_prune` picks.
-/// Only names in the log are removed, and only while they are regular files. Failures are ignored:
-/// the save itself succeeded, and a backup that cannot be removed stays logged for the next save.
-fn record_backup(path: &Path, backup: &str) {
-    let Some(mut names) = logged_backups(path) else { return };
-    names.retain(|name| !same_name(name, backup) && is_regular_file(&path.with_file_name(name)));
-    names.push(backup.to_string());
-    let offset = local_offset_seconds();
-    let days: Vec<Option<i64>> = names.iter().map(|name| {
-        std::fs::metadata(path.with_file_name(name)).and_then(|m| m.modified()).ok().and_then(|time| local_day(time, offset))
-    }).collect();
-    // No usable clock: nothing can be told about the days, so the save prunes nothing this time.
-    let prune = local_day(std::time::SystemTime::now(), offset).map_or_else(Vec::new, |today| backups_to_prune(&days, today));
-    let mut kept = Vec::with_capacity(names.len());
-    for (i, name) in names.into_iter().enumerate() {
-        if prune.contains(&i) {
-            match std::fs::remove_file(path.with_file_name(&name)) {
-                Ok(()) => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {}
-            }
-        }
-        kept.push(name);
+fn backup_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in Blake2s256::digest(bytes) {
+        let _ = write!(hex, "{byte:02x}");
     }
-    let _ = replace_file(&backup_log_path(path), format!("{}\n", kept.join("\n")).as_bytes());
+    hex
+}
+
+fn record_backup(path: &Path, backup: &str, original: &[u8]) {
+    if backup.contains(['\n', '\r', '\t']) { return; }
+    let Some((mut entries, previous)) = logged_backups(path) else { return };
+    entries.retain(|entry| !same_name(&entry.name, backup) && is_regular_file(&path.with_file_name(&entry.name)));
+    entries.push(LoggedBackup { name: backup.into(), digest: backup_digest(original) });
+    let offset = local_offset_seconds();
+    let days: Vec<_> = entries.iter().map(|entry| {
+        std::fs::metadata(path.with_file_name(&entry.name)).and_then(|m| m.modified()).ok().and_then(|time| local_day(time, offset))
+    }).collect();
+    let prune: HashSet<_> = local_day(std::time::SystemTime::now(), offset)
+        .map_or_else(Vec::new, |today| backups_to_prune(&days, today)).into_iter().collect();
+    let mut log = String::new();
+    let mut retiring = Vec::new();
+    for (i, entry) in entries.into_iter().enumerate() {
+        if prune.contains(&i) {
+            retiring.push(entry);
+        } else {
+            log.push_str(&format!("v2\t{}\t{}\n", entry.digest, entry.name));
+        }
+    }
+    if log.len() > 256 * 1024 || update_backup_log(&backup_log_path(path), previous.as_deref(), log.as_bytes()).is_err() { return; }
+
+    // The log records the bytes we actually wrote. A file that has since been
+    // edited, replaced or made unreadable becomes a manually managed backup.
+    for entry in retiring {
+        let candidate = path.with_file_name(entry.name);
+        if !is_regular_file(&candidate) { continue; }
+        let Ok(bytes) = read_file_bytes(&candidate) else { continue };
+        if backup_digest(&bytes) == entry.digest {
+            let _ = std::fs::remove_file(candidate);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    /// FAT, exFAT and many network drives refuse to replace a file that is open, even by the app itself.
+    #[cfg(windows)]
+    #[test]
+    fn a_budget_saves_on_a_drive_that_cannot_replace_an_open_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("budget_simple_drive_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("budget.bgt");
+        std::fs::write(&path, "old").unwrap();
+        let simple = |from: &std::path::Path, to: &std::path::Path| {
+            drop(std::fs::OpenOptions::new().read(true).share_mode(0).open(to)?);
+            std::fs::rename(from, to)
+        };
+        super::save_staged_with(&path, "new", Some(b"old"), simple).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        // A budget another program holds is still refused, and nothing is left behind.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(super::save_staged_with(&path, "newer", Some(b"new"), simple).unwrap_err().contains("open in another program"));
+        drop(held);
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| !n.ends_with(".baklog")).collect();
+        names.sort();
+        assert_eq!(names, ["budget.bgt", "budget.bgt.bak"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn non_bmp_text_roundtrips_and_java_surrogates_decode() {
         let s = "Pay \u{1F600} x, \u{e9}";
@@ -826,13 +1117,20 @@ mod tests {
         assert_eq!(local_day(noon, -13 * 3600), Some(99));
         // Twelve backups: three on day 90, nine today. Day 90's first and today's first stay.
         let days: Vec<Option<i64>> = [90, 90, 90].into_iter().chain([100; 9]).map(Some).collect();
-        assert_eq!(backups_to_prune(&days, 100), [1, 2]);
-        // Unknown or long-gone days have no protection.
+        assert_eq!(backups_to_prune(&days, 100), [1]);
+        // Unreadable file times are not safe to prune.
         let days: Vec<Option<i64>> = [None, Some(100 - BACKUP_DAYS as i64)].into_iter().chain([Some(100); 10]).collect();
-        assert_eq!(backups_to_prune(&days, 100), [0, 1]);
+        assert_eq!(backups_to_prune(&days, 100), [1]);
         // Protected backups can leave more than the limit: nothing unprotected is left to remove.
         let days: Vec<Option<i64>> = (0..15).map(|back| Some(100 - back)).rev().collect();
         assert!(backups_to_prune(&days, 100).is_empty());
+        // Filling the allowance with daily backups used to delete the very
+        // next save, even though it was the most recent version.
+        let mut days = days;
+        days.push(Some(100));
+        assert!(backups_to_prune(&days, 100).is_empty());
+        days.extend([Some(100); MAX_BACKUPS]);
+        assert_eq!(backups_to_prune(&days, 100), [15]);
     }
 
     #[test]

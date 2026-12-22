@@ -21,6 +21,22 @@ pub fn window_title(file: Option<&str>, dirty: bool) -> String {
     title
 }
 
+/// Shown for `--help`. Without it the option was ignored and the last budget opened in a window.
+pub const USAGE: &str = "\
+Usage: budget-gui [FILE.bgt] [OPTIONS]
+
+Opens FILE.bgt, or the budget that was open last.
+
+  --month YYYYMM        Show this month
+  --filter TEXT         Search for this text
+  --today YYYYMMDD      Treat this date as today
+  --size WIDTHxHEIGHT   Window size
+  --dark                Use the dark appearance
+  --screenshot FILE     Save a picture of the window and close
+  -V, --version         Show the version and build
+  --version-json        Show the version and build as JSON
+  -h, --help            Show this help";
+
 pub fn cli_output(args: &[String]) -> Option<String> {
     if args.iter().any(|argument| argument == "--version-json") {
         Some(format!("{{\"app\":\"Budget Calendar\",\"version\":{},\"build_id\":{},\"target\":{},\"profile\":{}}}", json_string(VERSION), json_string(BUILD_ID), json_string(BUILD_TARGET), json_string(BUILD_PROFILE)))
@@ -29,6 +45,8 @@ pub fn cli_output(args: &[String]) -> Option<String> {
         .any(|argument| argument == "--version" || argument == "-V")
     {
         Some(full_version())
+    } else if args.iter().any(|argument| matches!(argument.as_str(), "--help" | "-h" | "/?")) {
+        Some(format!("Budget Calendar v{VERSION}\n\n{USAGE}"))
     } else {
         None
     }
@@ -108,6 +126,17 @@ mod tests {
             cli_output(&args(&["--version", "--version-json"])),
             Some(output)
         );
+    }
+
+    #[test]
+    fn help_is_answered_without_opening_a_budget_and_names_every_option() {
+        for flag in ["--help", "-h", "/?"] {
+            let output = cli_output(&args(&["Household.bgt", flag])).expect("help is handled before the window opens");
+            assert!(output.starts_with(&format!("Budget Calendar v{VERSION}\n")), "{output}");
+            for option in ["--month", "--filter", "--today", "--size", "--dark", "--screenshot", "--version", "--version-json", "--help"] {
+                assert!(output.contains(option), "{option} is missing from the help");
+            }
+        }
     }
 
     #[test]

@@ -36,7 +36,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 24.19.0
+          node-version: 24.24.0
 
       - name: Read the version and check it matches the tag
         id: version
@@ -68,7 +68,7 @@ jobs:
         run: cargo fetch --locked
       - name: Install Playwright
         shell: powershell
-        run: npm install --no-save --no-package-lock --prefix target/ci-tools playwright@1.58.2
+        run: npm install --no-save --no-package-lock --prefix target/ci-tools playwright@1.66.0
 
       - name: Run the release gate
         shell: powershell

@@ -66,7 +66,7 @@ if ($wasm.Length -lt 8 -or [BitConverter]::ToString($wasm[0..7]) -cne '00-61-73-
 & (Join-Path $PSScriptRoot 'stamp-mobile-worker.ps1') -PublicDirectory (Join-Path $root 'budget-mobile/public') -Check | Out-Null
 $hashes = [ordered]@{}
 foreach ($entry in $files.GetEnumerator()) { $hashes[$entry.Key] = Get-Sha256 $entry.Value }
-$identity = [ordered]@{ app = 'Budget Calendar'; version = $version; node = '>=24.19.0 <25'; files = $hashes }
+$identity = [ordered]@{ app = 'Budget Calendar'; version = $version; node = '>=24.24.0 <25'; files = $hashes }
 $identityJson = $identity | ConvertTo-Json -Depth 6
 $zipName = "budget-mobile-v$version.zip"
 $manifestPath = Join-Path $output 'release.json'

@@ -20,6 +20,7 @@ enum StatusFilter {
     #[default]
     All,
     Active,
+    Ended,
     Disabled,
 }
 
@@ -41,6 +42,7 @@ fn visible_payments(
     search: &str,
     status: StatusFilter,
     sort: SortOrder,
+    today: i32,
 ) -> Vec<usize> {
     let search = search.trim().to_lowercase();
     // Lower-cased once per payment rather than once per comparison.
@@ -50,7 +52,8 @@ fn visible_payments(
             let p = &payments[i];
             let status_matches = match status {
                 StatusFilter::All => true,
-                StatusFilter::Active => !p.disabled,
+                StatusFilter::Active => !p.disabled && !ended(p, today),
+                StatusFilter::Ended => !p.disabled && ended(p, today),
                 StatusFilter::Disabled => p.disabled,
             };
             status_matches
@@ -135,6 +138,8 @@ struct ListKey {
     search: String,
     status: StatusFilter,
     sort: SortOrder,
+    /// Which payments have ended.
+    today: i32,
 }
 
 #[derive(Default)]
@@ -156,7 +161,7 @@ impl PaymentList {
         if self.selected.is_some_and(|id| db.get_by_id(id).is_none()) {
             self.selected = None;
         }
-        let count = self.visible(db, revision).len();
+        let count = self.visible(db, revision, today).len();
         heading(ui, db, t, count);
         egui::Frame::new()
             .fill(t.surface)
@@ -164,13 +169,13 @@ impl PaymentList {
             .corner_radius(theme::RADIUS)
             .inner_margin(12.0)
             .show(ui, |ui| {
-                self.search_row(ui, t);
+                self.search_row(ui, t, revision.0);
                 ui.add_space(4.0);
                 self.filter_row(ui, t);
             });
         ui.add_space(12.0);
         // The search, filter or order may have changed above.
-        let rows = self.visible(db, revision);
+        let rows = self.visible(db, revision, today);
         if rows.is_empty() {
             return self.empty_state(ui, db, t).then_some(Action::Add(today));
         }
@@ -178,14 +183,14 @@ impl PaymentList {
     }
 
     /// The visible payments' indices, filtered and sorted only when their inputs changed.
-    fn visible(&mut self, db: &BudgetDb, revision: (u64, i32)) -> Rc<[usize]> {
-        let key = ListKey { revision, payments: db.payments.len(), search: self.search.clone(), status: self.status, sort: self.sort };
+    fn visible(&mut self, db: &BudgetDb, revision: (u64, i32), today: i32) -> Rc<[usize]> {
+        let key = ListKey { revision, payments: db.payments.len(), search: self.search.clone(), status: self.status, sort: self.sort, today };
         if let Some((cached, rows)) = &self.visible {
             if *cached == key {
                 return rows.clone();
             }
         }
-        let rows: Rc<[usize]> = visible_payments(&db.payments, &self.search, self.status, self.sort).into();
+        let rows: Rc<[usize]> = visible_payments(&db.payments, &self.search, self.status, self.sort, today).into();
         self.visible = Some((key, rows.clone()));
         rows
     }
@@ -195,18 +200,23 @@ impl PaymentList {
         self.status = StatusFilter::All;
     }
 
-    fn search_row(&mut self, ui: &mut Ui, t: &Tokens) {
+    fn search_row(&mut self, ui: &mut Ui, t: &Tokens, generation: u64) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(ph::MAGNIFYING_GLASS).color(t.text_muted));
             let search = ui.add_sized(
                 [ui.available_width() - 85.0, 34.0],
                 egui::TextEdit::singleline(&mut self.search)
-                    .id_source("payment_library_search")
+                    .id_source(("payment_library_search", generation))
                     .hint_text("Search description or category")
                     .margin(Vec2::new(10.0, 7.0)),
             );
             crate::accessible_name(ui.ctx(), &search, "Search payments");
             crate::note_text_focus(ui.ctx(), &search);
+            if !self.search.is_empty() && (search.has_focus() || search.lost_focus())
+                && !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.search.clear();
+                self.focus_search = true;
+            }
             if self.focus_search {
                 search.request_focus();
                 self.focus_search = false;
@@ -225,7 +235,8 @@ impl PaymentList {
             ui.spacing_mut().item_spacing.x = 5.0;
             for (filter, label) in [
                 (StatusFilter::All, "All"),
-                (StatusFilter::Active, "Enabled"),
+                (StatusFilter::Active, "Active"),
+                (StatusFilter::Ended, "Ended"),
                 (StatusFilter::Disabled, "Disabled"),
             ] {
                 let selected = self.status == filter;
@@ -257,13 +268,15 @@ impl PaymentList {
                 }
                 if filter == StatusFilter::Active {
                     response.on_hover_text(
-                        "All enabled payments, including historical records.",
+                        "Payments that still have transactions to come.",
                     );
+                } else if filter == StatusFilter::Ended {
+                    response.on_hover_text("Payments whose last date has passed.");
                 }
             }
             ui.add_space(14.0);
             ui.label(RichText::new("Sort by").color(t.text_muted));
-            egui::ComboBox::from_id_salt("payment_library_sort")
+            let sort = egui::ComboBox::from_id_salt("payment_library_sort")
                 .selected_text(self.sort.label())
                 .width(186.0)
                 .show_ui(ui, |ui| {
@@ -276,6 +289,7 @@ impl PaymentList {
                         ui.selectable_value(&mut self.sort, sort, sort.label());
                     }
                 });
+            crate::accessible_name(ui.ctx(), &sort.response, "Sort by");
             if !self.search.is_empty() || self.status != StatusFilter::All {
                 ui.add_space(8.0);
                 let reset = ui.add(
@@ -381,7 +395,7 @@ impl PaymentList {
                     payment.description,
                     money(payment.amount, true),
                     schedule,
-                    if payment.disabled { "Disabled" } else { "Enabled" }
+                    status_badge(payment, today).unwrap_or("Active")
                 ),
             )
         });
@@ -402,10 +416,10 @@ impl PaymentList {
         if response.double_clicked() {
             action = Some(Action::EditPayment(payment.id));
         }
-        let start_label = start_label(payment.start_date, today);
+        let start_label = dates_label(payment, today);
         row_text(ui, payment, row, columns, t, &schedule, &start_label);
         // Only the exception state is marked; enabled rows stay quiet.
-        if let Some(status) = status_badge(payment) {
+        if let Some(status) = status_badge(payment, today) {
             let mut status_ui = ui.new_child(
                 UiBuilder::new()
                     .id_salt(("payment_status", payment.id))
@@ -467,16 +481,16 @@ impl PaymentList {
                 action = Some(Action::EditPayment(payment.id));
             }
         }
-        actions_ui
-            .menu_button(ph::DOTS_THREE, |ui| {
+        let more = crate::theme::menu(&mut actions_ui, ph::DOTS_THREE, |ui| {
                 if ui.button(RichText::new("Delete payment…").color(t.negative)).clicked() {
                     self.selected = Some(payment.id);
                     action = Some(Action::DeletePayment(payment.id));
-                    ui.close_menu();
+                    ui.close();
                 }
-            })
-            .response
-            .on_hover_text("More payment actions");
+            });
+        // The button shows only an icon glyph; a screen reader needs to hear which payment it belongs to.
+        crate::accessible_name(ui.ctx(), &more, &format!("More actions for {}", payment.description));
+        more.on_hover_text("More payment actions");
         action
     }
 }
@@ -504,7 +518,7 @@ fn column_headings(ui: &mut Ui, t: &Tokens, columns: &Columns, width: f32) {
     for (text, offset, align) in [
         ("Payment", columns.name, Align2::LEFT_CENTER),
         ("Amount", columns.amount_right, Align2::RIGHT_CENTER),
-        ("Schedule / start", columns.schedule, Align2::LEFT_CENTER),
+        ("Schedule / dates", columns.schedule, Align2::LEFT_CENTER),
         ("Status", columns.status, Align2::LEFT_CENTER),
         ("Actions", columns.actions, Align2::LEFT_CENTER),
     ] {
@@ -552,9 +566,14 @@ fn row_text(ui: &Ui, payment: &Payment, row: Rect, columns: &Columns, t: &Tokens
 /// Width reserved for a row's Edit button whether or not it is drawn.
 const EDIT_SLOT_WIDTH: f32 = 52.0;
 
-/// The status column marks only the exception state: disabled payments.
-fn status_badge(payment: &Payment) -> Option<&'static str> {
-    payment.disabled.then_some("Disabled")
+/// The status column marks only the exceptions: payments that add nothing to come.
+fn status_badge(payment: &Payment, today: i32) -> Option<&'static str> {
+    if payment.disabled { Some("Disabled") } else { ended(payment, today).then_some("Ended") }
+}
+
+/// The payment's last date has passed.
+fn ended(payment: &Payment, today: i32) -> bool {
+    crate::view::ends_on(payment).is_some_and(|last| last < today)
 }
 
 /// The per-row Edit button shows on the hovered or the selected row only.
@@ -568,10 +587,16 @@ fn short_date(date: i32) -> String {
     format!("{} {} {}", d.day(), MONTHS[d.month() as usize], d.year())
 }
 
-/// "Starts 2 Jan 2027" for a future start, "Since 2 Jan 2026" otherwise.
-fn start_label(start_date: i32, today: i32) -> String {
-    let verb = if start_date > today { "Starts" } else { "Since" };
-    format!("{verb} {}", short_date(start_date))
+/// "Starts 2 Jan 2027" for a future start and "Since 2 Jan 2026" for a past one, "2 Jan 2026 to
+/// 5 Mar 2027" for a payment that ends, and the date alone for a single payment.
+fn dates_label(payment: &Payment, today: i32) -> String {
+    let start = payment.start_date;
+    match crate::view::ends_on(payment) {
+        Some(end) if end <= start => short_date(start),
+        Some(end) => format!("{} to {}", short_date(start), short_date(end)),
+        None if start > today => format!("Starts {}", short_date(start)),
+        None => format!("Since {}", short_date(start)),
+    }
 }
 
 struct Columns {
@@ -642,8 +667,10 @@ mod tests {
 
     /// The visible records themselves (the list keeps their indices).
     fn visible_payments<'a>(records: &'a [Payment], search: &str, status: StatusFilter, sort: SortOrder) -> Vec<&'a Payment> {
-        super::visible_payments(records, search, status, sort).into_iter().map(|i| &records[i]).collect()
+        super::visible_payments(records, search, status, sort, TODAY).into_iter().map(|i| &records[i]).collect()
     }
+
+    const TODAY: i32 = 20261027;
 
     #[test]
     fn the_visible_list_is_reused_until_the_document_search_filter_or_order_changes() {
@@ -652,23 +679,23 @@ mod tests {
         db.add(payment(0, "Hydro", 20261005, -80.0));
         let revision = (1, db.update_count);
         let mut list = PaymentList::default();
-        let all = list.visible(&db, revision);
+        let all = list.visible(&db, revision, TODAY);
         assert_eq!(all.iter().map(|&i| db.payments[i].description.as_str()).collect::<Vec<_>>(), ["Hydro", "Rent"]);
-        assert!(Rc::ptr_eq(&all, &list.visible(&db, revision)), "an unchanged list is not filtered and sorted again");
+        assert!(Rc::ptr_eq(&all, &list.visible(&db, revision, TODAY)), "an unchanged list is not filtered and sorted again");
         list.search = "rent".into();
-        let rent = list.visible(&db, revision);
+        let rent = list.visible(&db, revision, TODAY);
         assert_eq!(rent.len(), 1);
-        assert!(Rc::ptr_eq(&rent, &list.visible(&db, revision)));
+        assert!(Rc::ptr_eq(&rent, &list.visible(&db, revision, TODAY)));
         list.search.clear();
         list.sort = SortOrder::Amount;
-        assert_eq!(list.visible(&db, revision).iter().map(|&i| db.payments[i].amount).collect::<Vec<_>>(), [-900.0, -80.0]);
+        assert_eq!(list.visible(&db, revision, TODAY).iter().map(|&i| db.payments[i].amount).collect::<Vec<_>>(), [-900.0, -80.0]);
         list.status = StatusFilter::Disabled;
-        assert!(list.visible(&db, revision).is_empty());
+        assert!(list.visible(&db, revision, TODAY).is_empty());
         list.status = StatusFilter::All;
-        let before = list.visible(&db, revision);
+        let before = list.visible(&db, revision, TODAY);
         db.add(payment(0, "Gym", 20261010, -40.0));
-        assert_eq!(list.visible(&db, (1, db.update_count)).len(), 3, "an edit refreshes the list");
-        assert!(!Rc::ptr_eq(&before, &list.visible(&db, (2, db.update_count))), "so does another budget");
+        assert_eq!(list.visible(&db, (1, db.update_count), TODAY).len(), 3, "an edit refreshes the list");
+        assert!(!Rc::ptr_eq(&before, &list.visible(&db, (2, db.update_count), TODAY)), "so does another budget");
     }
 
     #[test]
@@ -723,10 +750,12 @@ mod tests {
 
     #[test]
     fn status_filter_uses_disabled_flag_and_composes_with_search() {
-        let active = payment(1, "Rent", 20100101, -1000.0);
+        let mut active = payment(1, "Rent", 20100101, -1000.0);
+        active.set_end_mode(END_MODE_INDEFINITE);
         let mut disabled = payment(2, "Old rent", 20100101, -900.0);
         disabled.disabled = true;
-        let records = vec![disabled, active];
+        let records = vec![disabled, active, payment(3, "Rent deposit", 20100101, -500.0)];
+        assert_eq!(ids(visible_payments(&records, "rent", StatusFilter::Ended, SortOrder::Name)), [3], "a disabled payment is listed as disabled, not as ended");
         assert_eq!(
             ids(visible_payments(
                 &records,
@@ -830,11 +859,24 @@ mod tests {
     }
 
     #[test]
-    fn status_column_marks_only_disabled_payments() {
+    fn status_column_marks_disabled_and_ended_payments() {
         let mut p = payment(1, "Rent", 20260101, -100.0);
-        assert_eq!(status_badge(&p), None);
+        p.set_end_mode(END_MODE_INDEFINITE);
+        assert_eq!(status_badge(&p, TODAY), None);
+        // A cancelled subscription used to look exactly like a running one.
+        p.set_end_mode(END_MODE_DATE);
+        p.end_date = 20261026;
+        assert_eq!(status_badge(&p, TODAY), Some("Ended"));
+        p.end_date = TODAY;
+        assert_eq!(status_badge(&p, TODAY), None);
+        // Ten monthly payments from January end in October; one moved to November is still to come.
+        p.set_end_mode(END_MODE_N_PAYS);
+        p.n_pays = 10;
+        assert_eq!((crate::view::ends_on(&p), status_badge(&p, TODAY)), (Some(20261001), Some("Ended")));
+        p.set_custom_amount(20261105, -100.0);
+        assert_eq!(status_badge(&p, TODAY), None);
         p.disabled = true;
-        assert_eq!(status_badge(&p), Some("Disabled"));
+        assert_eq!(status_badge(&p, TODAY), Some("Disabled"));
     }
 
     #[test]
@@ -846,9 +888,19 @@ mod tests {
     }
 
     #[test]
-    fn start_label_drops_leading_zero_and_says_since_for_past_dates() {
-        assert_eq!(start_label(20260102, 20261027), "Since 2 Jan 2026");
-        assert_eq!(start_label(20261027, 20261027), "Since 27 Oct 2026");
-        assert_eq!(start_label(20271205, 20261027), "Starts 5 Dec 2027");
+    fn dates_say_when_a_payment_starts_and_ends() {
+        let mut p = payment(1, "Rent", 20260102, -100.0);
+        assert_eq!(dates_label(&p, TODAY), "2 Jan 2026", "a single payment has one date");
+        p.set_end_mode(END_MODE_INDEFINITE);
+        assert_eq!(dates_label(&p, TODAY), "Since 2 Jan 2026");
+        p.start_date = 20271205;
+        assert_eq!(dates_label(&p, TODAY), "Starts 5 Dec 2027");
+        p.start_date = 20260102;
+        p.set_end_mode(END_MODE_N_PAYS);
+        p.n_pays = 3;
+        assert_eq!(dates_label(&p, TODAY), "2 Jan 2026 to 2 Mar 2026");
+        p.set_end_mode(END_MODE_DATE);
+        p.end_date = 20270305;
+        assert_eq!(dates_label(&p, TODAY), "2 Jan 2026 to 5 Mar 2027");
     }
 }

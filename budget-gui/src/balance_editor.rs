@@ -24,6 +24,9 @@ impl BalanceEditor {
         Self { date, amount: seed_text.clone(), seed_text, seed_value: current, adjusted, error: None, focus_amount: true }
     }
 
+    /// A balance was typed that closing the editor would lose.
+    pub fn is_changed(&self) -> bool { self.amount != self.seed_text }
+
     pub fn set_error(&mut self, error: String) { self.error = Some(error); }
 
     fn apply(&mut self) -> BalanceAction {
@@ -46,7 +49,7 @@ impl BalanceEditor {
         let mut action = BalanceAction::None;
         let mut enter = false;
         egui::Modal::new(egui::Id::new("balance_editor")).frame(t.card().inner_margin(24)).show(ctx, |ui| {
-            ui.set_width(480.0_f32.min((ctx.screen_rect().width() - 96.0).max(240.0)));
+            ui.set_width(480.0_f32.min((ctx.content_rect().width() - 96.0).max(240.0)));
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
             ui.heading("Edit balance");
             ui.horizontal_wrapped(|ui| {

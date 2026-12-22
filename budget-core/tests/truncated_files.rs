@@ -7,6 +7,44 @@ use std::path::PathBuf;
 
 const TODAY: i32 = 20261030;
 
+#[test]
+fn dated_options_retain_order_and_duplicate_balances_across_multiple_lines() {
+    let text = concat!("v,2\n",
+        ":,20260901=old,20260902=second,20260901#,20260901:7,20260901&1,20260902&2\n",
+        ":,20260901=new,20260901;,20260901:9,20260901&-1,20260901&3\n",
+        "## END-OF-DATA; line_no=4 ##");
+    let loaded = bgt::load_str(text, TODAY, None).unwrap();
+    let adjustments = loaded.adjustments.unwrap();
+    assert_eq!(adjustments.note.len(), 2);
+    assert_eq!(adjustments.note[0].note, "new");
+    assert_eq!(adjustments.flag.len(), 1);
+    assert_eq!(adjustments.flag[0].value, ';');
+    assert_eq!(adjustments.opt.iter().map(|o| o.amount).collect::<Vec<_>>(), [7.0, 9.0]);
+    assert_eq!(adjustments.hilighting.iter().map(|h| h.bg_color).collect::<Vec<_>>(), [2, 3]);
+    let saved = bgt::save_str(&[], &adjustments, "", None).unwrap();
+    let reopened = bgt::load_str(&saved, TODAY, None).unwrap().adjustments.unwrap();
+    assert_eq!(adjustments, reopened);
+}
+
+#[test]
+fn impossible_or_too_large_schedules_fail_before_allocating_a_calendar() {
+    let view = Cal::from_int(TODAY);
+    for line in [
+        "-10,Invalid,20260229,1m,1,20261231,16,  \n".to_owned(),
+        "-10,Old,10000101,1m,1,10000101,48,  \n".to_owned(),
+        "-10,Dense,20260101,1d,3000000,20260101,48,  \n".repeat(3),
+        "-0.01%999999999,Large loan,20260101,1d,1,20260101,64,  \n".to_owned(),
+    ] {
+        let loaded = bgt::load_str(&format!("v,2\n:\n=,\n{line}"), TODAY, None).unwrap();
+        assert!(BudgetDb::try_from_loaded_with_today(loaded, &view, 12, true, TODAY).is_err());
+    }
+    let mut db = BudgetDb::new_with_today(&view, 12, false, TODAY);
+    db.add(Payment::new(TODAY));
+    let old = (db.start_date, db.end_date, db.n_days());
+    assert!(db.try_rebuild_db(&Cal::from_int(99990101), 0, true).is_err());
+    assert_eq!((db.start_date, db.end_date, db.n_days()), old);
+}
+
 fn budget() -> String {
     let mut db = BudgetDb::new(&Cal::from_int(20261001), 12, false);
     for (name, amount) in [("Rent", -1100.0), ("Pay", 2500.0), ("Power", -90.0)] {
@@ -57,6 +95,25 @@ fn a_budget_cut_at_any_byte_never_reads_as_complete() {
             assert!(loaded.missing_end_marker, "cut at {cut}: {:?}", &full[..cut]);
         }
     }
+}
+
+#[test]
+fn the_end_marker_cannot_hide_a_second_budget_or_trailing_payments() {
+    let complete = budget();
+    for tail in [" unexpected", "\n-20, Dinner, 20261215, 1m, 1, 20261215, 48,  ", "\n## END-OF-DATA; line_no=8 ##", "\nv,2\n:\n=,"] {
+        assert!(bgt::load_str(&(complete.clone() + tail), TODAY, None).is_err(), "{tail}");
+    }
+    assert!(bgt::load_str("## END-OF-DATA; line_no=1 ##", TODAY, None).is_err());
+    let loaded = bgt::load_str(&(complete + "\n# compatible trailing comment\n"), TODAY, None).unwrap();
+    assert!(!loaded.missing_end_marker);
+    assert_eq!(loaded.payments.len(), 3);
+}
+
+#[test]
+fn badly_malformed_input_has_a_bounded_error_report() {
+    let error = bgt::load_str(&"bad amount, test\n".repeat(10_000), TODAY, None).unwrap_err();
+    assert!(error.log.contains("Too many file errors"));
+    assert!(error.log.len() < 65536);
 }
 
 #[test]

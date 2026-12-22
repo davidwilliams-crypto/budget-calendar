@@ -38,6 +38,32 @@ for(const [name,command] of Object.entries(edits))test(`undo puts back ${name} a
  assert.equal(state.value.pending.length,2,'the original edit stays in the queue and the undo follows it');assert.equal(state.value.revision,1,'nothing about the shared history is touched');assert.deepEqual(state.value.baseline,start);
  assert.match(state.value.pending[1].summary,/^Undo: /);assert.equal(undoStatus(state.value,id),'undone');
 });
+for(const when of ['before','after'])test('an undo '+when+' conflict review restores the partner’s version of the same entry',async()=>{
+ const start=seeded(),state=device(start),rentId=idOf(start,'Rent');
+ const command={type:'transaction',id:rentId,date:20261115,amount:-1600,note:'Mine',flag:'^',scope:'one'};
+ const id=await edit(state,command);
+ if(when==='before')assert.equal((await undo(state,id)).ok,true);
+ const partner=direct(start,{...command,amount:-1900,note:'Partner',flag:';'});
+ await state.receive(remote(2,partner));
+ assert.deepEqual((await state.reapply(apply,'undo-review')).skipped,[]);
+ if(when==='after')assert.equal((await undo(state,id)).ok,true);
+ assert.deepEqual(dated(state.value.working),dated(partner));
+ const again=direct(partner,{type:'day_note',date:20261116,note:'Partner again'});
+ await state.receive(remote(3,again));
+ await state.reapply(apply,'undo-review-2');
+ assert.deepEqual(dated(state.value.working),dated(again));
+ assert.deepEqual(state.value.working.adjustments.note,again.adjustments.note);
+});
+test('a mismatched receipt cannot consume the first item or a newer conflict',async()=>{
+ const state=device(seeded()),id=await edit(state,{type:'day_note',date:20261115,note:'Mine'});
+ const first=await state.prepare(async s=>s);
+ for(const receipt of [{...remote(2,first.payload),operationId:'unrelated'},remote(4,first.payload)])await assert.rejects(state.ack(receipt),/does not match/);
+ assert.equal(state.value.pending[0].operationId,id);
+ await state.receive(remote(3,seeded()));await state.receive(remote(2,seeded()));
+ assert.equal(state.value.conflict.revision,3);
+ await assert.rejects(state.ack(remote(2,first.payload)),/does not match/);
+ assert.equal(state.value.pending[0].operationId,id);
+});
 test('a whole-series delete comes back under a new identity, so the deleted one is not revived',async()=>{
  const start=seeded(),state=device(start),old=idOf(start,'Rent'),before=dated(start),id=await edit(state,{type:'delete',id:old},'Entry deleted');assert.equal((await undo(state,id)).ok,true);
  assert.deepEqual(dated(state.value.working),before);assert.ok(state.value.working.tombstones.includes(old));assert.notEqual(idOf(state.value.working,'Rent'),old);
