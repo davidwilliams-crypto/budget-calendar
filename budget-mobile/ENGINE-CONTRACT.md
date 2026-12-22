@@ -39,7 +39,10 @@ Commands use `type` and stable record `id`:
 - `{type:"transaction",id,date,amount,note,flag,scope:"one"|"future"}`.
 - `{type:"move",id,from,to,amount}`.
 - `{type:"delete",id,date?:date}`; omit date to delete entire record.
+- `{type:"end",id,date}` ends a recurring payment after `date`: that occurrence and every earlier one stay as they are.
 - `{type:"restore",id,date}` restores a skipped occurrence.
+
+A command is refused when its result could not be opened again, such as a start date in the year 1026 (`Check the year`).
 - `{type:"balance",date,amount:number|null}` sets/removes a checkpoint.
 - `{type:"day_note",date,note:string|null}`.
 - `{type:"notes",notes}` sets budget notes.

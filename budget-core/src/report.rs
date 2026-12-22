@@ -881,8 +881,9 @@ pub fn generate_paid_unpaid_report(db: &mut BudgetDb, start: &Cal, end: &Cal, im
 // §10 Printed monthly calendar -> saveHTML
 // ---------------------------------------------------------------------------------------------
 
-/// The `$HTML_STYLE` head constant (verbatim, including the unclosed `@media print{`).
-pub const CALENDAR_HEAD: &str = "<HTML>\n<HEAD>\n<TITLE>Budget Report</TITLE>\n<style type='text/css'>\ntable { font-size:12px; border-width:0px; border-collapse: collapse; }\nth { white-space: nowrap; font-size:13px; font-family: Helvetica; background-color:#f0f0f3; border-width: 1px;padding: 8px; border-style: solid; border-color: #729ea5; text-align:center; }\ntd.day { white-space: nowrap; text-align: left; font-size: 17px; font-family: Terminus,Consolas,Profont,'Andale Mono'; font-weight: bold; border-width: 1px; border-bottom: 0px; padding: 8px; border-style: solid; border-color: #729ea5; }\ntd.bal { white-space: nowrap; text-align: right; font-size: 13px; font-family: Terminus,Consolas,Profont,'Andale Mono'; font-weight: bold; font-style:oblique; border-width: 1px; border-top: 0px; padding: 8px;border-style: solid; border-color: #729ea5;}\ntd.dsc { white-space: nowrap; font-size:12px; font-family: Helvetica; border-width: 0px; text-align: left; padding-top: 5px; }\ntd.amt { white-space: nowrap; font-size:12px; font-family: Terminus,Consolas,Profont,'Andale Mono'; border-width: 0px; text-align: right; padding-top: 5px; }\n@media print{ .noprint{  display:none; }</style>\n</HEAD>\n<BODY bgcolor=ffffff>\n<input class='noprint' type='checkbox' onchange=\"var v = (this.checked ? 'hidden' : 'visible'); [].forEach.call(document.querySelectorAll('.bamt'), function (el){el.style.visibility = v;});\"><span class='noprint'>hide running balance</span></input>\n";
+/// The `$HTML_STYLE` head constant (verbatim, including the unclosed `@media print{`), except that a long
+/// description wraps in its day instead of widening the sheet, and a month is not split over two pages.
+pub const CALENDAR_HEAD: &str = "<HTML>\n<HEAD>\n<TITLE>Budget Report</TITLE>\n<style type='text/css'>\ntable { font-size:12px; border-width:0px; border-collapse: collapse; }\nth { white-space: nowrap; font-size:13px; font-family: Helvetica; background-color:#f0f0f3; border-width: 1px;padding: 8px; border-style: solid; border-color: #729ea5; text-align:center; }\ntd.day { white-space: nowrap; text-align: left; font-size: 17px; font-family: Terminus,Consolas,Profont,'Andale Mono'; font-weight: bold; border-width: 1px; border-bottom: 0px; padding: 8px; border-style: solid; border-color: #729ea5; }\ntd.bal { white-space: nowrap; text-align: right; font-size: 13px; font-family: Terminus,Consolas,Profont,'Andale Mono'; font-weight: bold; font-style:oblique; border-width: 1px; border-top: 0px; padding: 8px;border-style: solid; border-color: #729ea5;}\ntd.dsc { overflow-wrap: anywhere; font-size:12px; font-family: Helvetica; border-width: 0px; text-align: left; padding-top: 5px; }\ntd.amt { white-space: nowrap; font-size:12px; font-family: Terminus,Consolas,Profont,'Andale Mono'; border-width: 0px; text-align: right; padding-top: 5px; }\n@media print{ .noprint{  display:none; } .month { break-inside: avoid; }</style>\n</HEAD>\n<BODY bgcolor=ffffff>\n<input class='noprint' type='checkbox' onchange=\"var v = (this.checked ? 'hidden' : 'visible'); [].forEach.call(document.querySelectorAll('.bamt'), function (el){el.style.visibility = v;});\"><span class='noprint'>hide running balance</span></input>\n";
 
 /// `isDarkColor`: r < 10 && g < 10, or HSB brightness (max component / 255) < 0.7.
 fn is_dark_color(rgb: u32) -> bool {
@@ -928,7 +929,7 @@ pub fn generate_monthly_calendar(db: &mut BudgetDb, start: &Cal, end: &Cal, opts
         let mut d = m;
         let mut e = m;
         e.set_day_last();
-        out.push_str(&format!("<P ALIGN=CENTER><FONT size=+2><B>{}</B></FONT></P>\n<TABLE BORDER=1 CELLSPACING=2 WIDTH=\"100%\" >\n<TR>", sdate_my(&m)));
+        out.push_str(&format!("<DIV class='month'><P ALIGN=CENTER><FONT size=+2><B>{}</B></FONT></P>\n<TABLE BORDER=1 CELLSPACING=2 WIDTH=\"100%\" >\n<TR>", sdate_my(&m)));
         for i in 0..7 { out.push_str(&format!("<TH>{}", WDAY_NAMES[((first_dow + i) % 7) as usize])); }
         while dow(&d) != first_dow { d.add(Field::Day, -1); }
         while dow(&e) != last_dow { e.add(Field::Day, 1); }
@@ -979,7 +980,7 @@ pub fn generate_monthly_calendar(db: &mut BudgetDb, start: &Cal, end: &Cal, opts
         }
         let line = |label: &str, amount: f64| { let amount = snap_to_cent(amount); if amount == 0.0 { String::new() } else { format!(", {label} = <B>{}</B>", fmt(amount)) } };
         let corrections_text = line(STARTING_BALANCE, started) + &line(BALANCE_CORRECTIONS, corrections);
-        out.push_str(&format!("</TR>\n</TABLE>\n<P class='bal' ALIGN=CENTER><B>Totals:</B> Income = <B>{}</B>, Expenses = <B>{}</B> ({}){corrections_text}</P>\n<BR><BR>", fmt(income), fmt(expenses), fmt(snap_to_cent(income - expenses))));
+        out.push_str(&format!("</TR>\n</TABLE>\n<P class='bal' ALIGN=CENTER><B>Totals:</B> Income = <B>{}</B>, Expenses = <B>{}</B> ({}){corrections_text}</P>\n</DIV><BR><BR>", fmt(income), fmt(expenses), fmt(snap_to_cent(income - expenses))));
         m.add(Field::Month, 1);
         if !(m.lt(end) || m == *end) { break; }
     }

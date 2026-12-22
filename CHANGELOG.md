@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.14.0] - 2026-12-21
+
+A full review of the Windows app, the phone app, the sync service and the shared calculations. It also brings back the fixes from 0.11.3 to 0.11.6, which 0.12.0 and 0.13.0 were built without.
+
+- **Past transactions stay put.** Changing a payment from a date onward no longer drops, renames or re-prices an earlier transaction, moves a month's payment out of the calendar or pays a loan past what is owed. A change that cannot keep the past as it was is refused.
+- **Unsaved work is safer on Windows.** Two windows on one budget each keep their own recovery copy. Escape no longer throws away a form you have changed. Choosing Save changes before reopening a shared budget keeps the edit you just saved. Saving works on simple drives, such as some USB sticks, that cannot keep every file detail.
+- **End a payment.** Right-click a transaction and choose **End payment after this date…** to stop a payment and keep its history. On the phone, Delete offers "this date and later". Payments that have run out are marked **Ended** and have their own filter.
+- **Balances and warnings.** Click a day's balance to set it. **View → Low balance warning…** sets the limit below which a day is marked.
+- **Exact filters.** Filtering by a payment or category from a menu finds only that name, not every name that contains it. Disabled payments no longer count in a search total, and Money in and Money out add up the same way as on the phone.
+- **Reports.** Differences have the same sign in both columns, long names wrap in the printed calendar instead of widening it, and a month is no longer split over two pages.
+- **A phone form that says what it will do.** Before saving, the form lists the dates that move, appear or go. An amount you type applies to the date you opened, a one-time entry is edited as a whole, a corrected entry moved to another date counts once, and amounts accept thousands commas. Messages appear in the form instead of behind it.
+- **More on the phone's Today.** It shows when the balance was last set, with Update beside it, and lists recent bills nobody has marked paid. Days that close below zero are tinted.
+- **Phone settings and navigation.** The app follows the phone's dark setting, Back moves between tabs, and Settings has Change password and a list of waiting invitations.
+- **No more dead ends in sync.** A change the service refuses can be discarded instead of blocking every later one. A household that was never created can be dropped. Unsent changes stay with their household when you switch, and work for a household you were removed from can be exported.
+- **After a service backup is restored,** devices with a newer version ask which one everyone should have. Before, sync could stop with an error or replace other people's changes.
+- **Mistyped years are caught.** An edit that would make a shared budget impossible to open, such as a start date in 1026, is refused.
+- **Sync service.** It stores each budget once instead of twice, counts only failed sign-ins toward the limit, supports a reverse proxy of your own (`BUDGET_TRUSTED_PROXY=forwarded-for`), and its health check looks at the database. Back up the database before updating: the first start shrinks older records.
+- **Releases.** The archive script refuses a branch that lacks published fixes, and one command runs every release check.
+
 ## [0.13.0] - 2026-12-15
 
 - **Protect a Windows budget.** File → Save encrypted as… creates a password-protected file and switches to it after a successful save. The original file and its older backups keep their existing protection.
