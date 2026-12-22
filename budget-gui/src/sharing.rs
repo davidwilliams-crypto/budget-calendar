@@ -2211,6 +2211,17 @@ mod tests {
         newer.notes
     }
     #[test]
+    fn a_conflict_stops_edits_but_not_looking() {
+        let (mut app, _dir) = setup();
+        conflicted(&mut app);
+        app.calendar_action(crate::calendar::Action::Filter("cat:=Auto".into()));
+        app.calendar_action(crate::calendar::Action::Day(20261029));
+        assert!(app.filter.is_some() && app.dialogs.day == Some(20261029) && !app.sharing.open);
+        app.dialogs.day = None;
+        app.calendar_action(crate::calendar::Action::Add(20261029));
+        assert!(app.dialogs.payment_editor.is_none() && app.sharing.open, "an edit opens the review instead");
+    }
+    #[test]
     fn ctrl_s_during_a_conflict_leaves_it_resolvable() {
         let (mut app, _dir) = setup();
         let theirs = conflicted(&mut app);

@@ -300,6 +300,9 @@ pub fn month(db: &mut BudgetDb, cfg: &BudgetConfig, cur: &Cal, today: i32, key: 
     let total_cells = lead + n_days;
     let trail = (7 - total_cells % 7) % 7;
     let mut total = 0;
+    // Every transaction counts where it went, as on the phone. The summary below nets each category, so a
+    // refund there lowers spending instead of adding to income.
+    let (mut money_in, mut money_out) = (0.0, 0.0);
     let (mut cells, mut sources) = (Vec::new(), Vec::new());
     for i in 0..(total_cells + trail) {
         let mut cal = *cur;
@@ -321,6 +324,7 @@ pub fn month(db: &mut BudgetDb, cfg: &BudgetConfig, cur: &Cal, today: i32, key: 
                 for (pi, amount, balance, suffix) in trans {
                     let p = &db.payments[pi];
                     total += 1;
+                    if !p.disabled { if amount > 0.0 { money_in += amount } else { money_out += amount } }
                     let flag = p.get_flag(date);
                     let hi = p.get_hilighting(date);
                     let hi = if hi == -1 { p.default_hilighting() } else { hi };
@@ -361,7 +365,7 @@ pub fn month(db: &mut BudgetDb, cfg: &BudgetConfig, cur: &Cal, today: i32, key: 
     let opening = db.get_day(cur).map_or(0.0, |d| d.opening_balance);
     let closing = db.get_day(&last).map_or(0.0, |d| d.closing_balance);
     let avg = if closings.is_empty() { 0.0 } else { closings.iter().sum::<f64>() / closings.len() as f64 };
-    let quick = QuickStats { opening, closing, min, max, avg, income: st.total_income, expenses: st.total_expense, corrections: st.corrections, starting_balance: st.starting_balance };
+    let quick = QuickStats { opening, closing, min, max, avg, income: money_in, expenses: money_out, corrections: st.corrections, starting_balance: st.starting_balance };
     let (brief, shares_of_expenses) = brief(&st);
     Month { key, cells, sources, quick, brief, shares_of_expenses, total, below_min: min + 0.05 < cfg.min_balance_4_max_saving && min != max }
 }
@@ -605,6 +609,21 @@ mod build_tests {
             ("cat:=auto >0", "cat:=auto >0"), ("desc:=rent cat:=home", "desc:=rent cat:=home"), ("rent", "rent"), ("cat:=", "cat:=")] {
             assert_eq!(readable_filter(search), shown);
         }
+    }
+
+    #[test]
+    fn money_in_and_out_count_every_transaction_while_the_summary_nets_each_category() {
+        let mut sold = payment(20261005, "Old car", 500.0);
+        sold.category = Some("Auto".into());
+        let mut repair = payment(20261010, "Repair", -800.0);
+        repair.category = Some("Auto".into());
+        let mut off = payment(20261011, "Paused", -70.0);
+        off.disabled = true;
+        let (mut db, cur) = db_with(vec![sold, repair, off]);
+        let view = month(&mut db, &cur, None);
+        assert_eq!((view.quick.income, view.quick.expenses), (500.0, -800.0));
+        assert_eq!(view.brief.iter().find(|r| r.desc == "Auto").unwrap().amount, -300.0);
+        assert_eq!(view.quick.closing - view.quick.opening, -300.0);
     }
 
     #[test]

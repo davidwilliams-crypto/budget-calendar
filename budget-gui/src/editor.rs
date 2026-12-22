@@ -226,6 +226,8 @@ impl PaymentEditor {
     /// and a tentative payment can neither end when a loan is paid nor move off weekends.
     fn tentative_enabled(&self) -> bool { self.effective_end_mode() != END_MODE_LOAN_PAID }
     fn loan_end_enabled(&self) -> bool { !self.tentative }
+    /// Changed amounts carried through a loan would add up to more than was borrowed.
+    fn sticky_enabled(&self) -> bool { self.effective_end_mode() != END_MODE_LOAN_PAID || self.sticky }
     fn weekend_options_enabled(&self) -> bool { !self.tentative }
 
     /// A warning when applying `p` rewrites occurrences before `today` (amount or schedule changed).
@@ -313,6 +315,10 @@ impl PaymentEditor {
         let legacy_pair = self.original.is_tentative() && self.original.end_mode() == END_MODE_LOAN_PAID;
         if p.is_tentative() && p.end_mode() == END_MODE_LOAN_PAID && !legacy_pair {
             return Err("A loan payment cannot be tentative. Clear Tentative or choose another end condition.".into());
+        }
+        let legacy_carry = self.original.is_sticky() && self.original.end_mode() == END_MODE_LOAN_PAID;
+        if p.is_sticky() && p.end_mode() == END_MODE_LOAN_PAID && !legacy_carry {
+            return Err("A loan payment cannot carry changed amounts forward. Clear that option or choose another end condition.".into());
         }
         // An untouched value is kept as loaded; a typed one must be a whole number of days.
         if self.grace.trim() != self.original.grace_period_days.to_string() {
@@ -507,7 +513,8 @@ impl PaymentEditor {
                         });
                         ui.checkbox(&mut self.reminder, "Reminder")
                             .on_hover_text("A marker for your own reference. It does not change amounts, dates or balances.");
-                        ui.checkbox(&mut self.sticky, "Carry changed amounts forward")
+                        ui.add_enabled(self.sticky_enabled(), egui::Checkbox::new(&mut self.sticky, "Carry changed amounts forward"))
+                            .on_disabled_hover_text("Not available for loans: the carried amounts would overpay the loan.")
                             .on_hover_text("Later occurrences keep the last amount you changed before them, until the next change. Off: each occurrence uses the payment's amount unless you change it.");
                     });
                 });
@@ -1605,6 +1612,25 @@ mod tests {
         assert!(!e.tentative_enabled());
         e.end_mode = END_MODE_INDEFINITE;
         assert!(e.tentative_enabled());
+    }
+
+    #[test]
+    fn a_new_loan_payment_cannot_carry_changed_amounts_forward() {
+        let mut e = loan_editor();
+        assert!(!e.sticky_enabled());
+        e.sticky = true;
+        assert!(e.build(&db()).unwrap_err().contains("carry changed amounts"));
+        assert!(e.sticky_enabled(), "a box that is on can be switched off");
+        let mut p = Payment::new(20260101);
+        p.description = "Old loan".into(); p.amount = -100.0; p.freq_type = 'm';
+        p.set_end_mode(END_MODE_LOAN_PAID); p.loan_amount = 1000.0; p.set_sticky(true);
+        assert!(PaymentEditor::edit_at(&p, None).build(&db()).is_ok(), "an older file's loan stays editable");
+    }
+
+    #[test]
+    fn an_amount_copied_from_the_app_is_understood() {
+        assert_eq!(parse_amount("\u{2212}1,250.50", "Amount"), Ok(-1250.5));
+        assert_eq!(parse_amount("1000\u{2212}250", "Amount"), Ok(750.0));
     }
 
     #[test]
