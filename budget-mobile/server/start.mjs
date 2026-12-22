@@ -19,6 +19,7 @@ const app = createBudgetServer({
   development,
   trustedProxy: process.env.BUDGET_TRUSTED_PROXY ?? 'none',
   renderEnvironment: process.env.RENDER === 'true',
+  log: message => process.stderr.write(`${new Date().toISOString()} ${message}\n`),
   ...(process.env.BUDGET_MAX_PAYLOAD_BYTES ? { maxPayloadBytes: Number(process.env.BUDGET_MAX_PAYLOAD_BYTES) } : {}),
 });
 app.server.listen(port, host, () => process.stdout.write(`Budget private service listening on ${host}:${port}\n`));

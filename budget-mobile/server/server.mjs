@@ -11,6 +11,10 @@ const derive = promisify(scrypt);
 const PAYLOAD_LIMIT = 8 * 1024 * 1024;
 const AUTH_BODY_LIMIT = 16 * 1024;
 const RATE_CAPACITY = 10000;
+const RECEIPT_LIMIT = 10000;
+const BUDGET_STORAGE = 256 * 1024 * 1024;
+const SERVICE_STORAGE = 1024 * 1024 * 1024;
+const OWNED_LIMIT = 6;
 const KDF = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const MIME = { '.html': 'text/html; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json',
@@ -88,6 +92,13 @@ function canonicalAddress(value) {
   const high = Number.parseInt(mapped[1], 16); const low = Number.parseInt(mapped[2], 16);
   return `${high >>> 8}.${high & 255}.${low >>> 8}.${low & 255}`;
 }
+/** One home or phone holds a whole IPv6 /64, so limits count the network and not each of its addresses. */
+function limitIdentity(address) {
+  if (!address.includes(':')) return address;
+  const [head, tail = ''] = address.split('::');
+  const left = head ? head.split(':') : []; const right = tail ? tail.split(':') : [];
+  return [...left, ...new Array(address.includes('::') ? 8 - left.length - right.length : 0).fill('0'), ...right].slice(0, 4).join(':') + '::/64';
+}
 const proxyNetworks = new BlockList();
 for (const [address, prefix] of [['127.0.0.0', 8], ['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16]]) proxyNetworks.addSubnet(address, prefix, 'ipv4');
 proxyNetworks.addAddress('::1', 'ipv6');
@@ -97,8 +108,8 @@ proxyNetworks.addSubnet('fc00::', 7, 'ipv6');
 export function createBudgetServer(options) {
   const { setupToken, development = false, now = Date.now, inviteTtlMs = 48 * 3600000,
     sessionTtlMs = 7 * 86400000, historyLimit = 50, maxPayloadBytes = PAYLOAD_LIMIT,
-    trustedProxy = 'none', renderEnvironment = false } = options;
-  if (!['none', 'render'].includes(trustedProxy)) throw new Error('Unsupported trusted proxy configuration');
+    trustedProxy = 'none', renderEnvironment = false, log = () => {} } = options;
+  if (!['none', 'render', 'forwarded-for'].includes(trustedProxy)) throw new Error('Unsupported trusted proxy configuration');
   if (trustedProxy === 'render' && renderEnvironment !== true) throw new Error('Render proxy mode requires the Render platform environment');
   let origin;
   try { origin = new URL(options.publicOrigin); } catch { throw new Error('Configure a public HTTPS origin'); }
@@ -130,6 +141,15 @@ export function createBudgetServer(options) {
     CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires_at);
     CREATE INDEX IF NOT EXISTS member_user ON members(user_id);`);
   const sql = query => db.prepare(query);
+  // Version 1: a receipt no longer repeats the encrypted budget it confirmed. A retry proves it carries
+  // the same content before it is answered, so the copy only filled the database.
+  if (sql('PRAGMA user_version').get().user_version < 1) {
+    db.exec(`BEGIN IMMEDIATE;
+      UPDATE operations SET result=json_remove(result,'$.payload') WHERE json_type(result,'$.payload') IS NOT NULL;
+      PRAGMA user_version=1; COMMIT;`);
+  }
+  // An unmounted volume looks exactly like a new service. Say so, before anyone sets it up again.
+  if (!sql('SELECT 1 FROM users LIMIT 1').get()) log('This data folder has no account yet. If the service was in use before, stop it and check BUDGET_DATA_DIR and its volume.');
   const transaction = fn => {
     db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -164,12 +184,14 @@ export function createBudgetServer(options) {
     if (entry.reset <= time) { entry.count = 0; entry.reset = time + windowMs; }
     if (entry.count >= limit) { const error = new HttpError(429, 'rate_limited', 'Too many requests'); error.retryAfter = Math.max(1, Math.ceil((entry.reset - time) / 1000)); throw error; }
     entry.count++;
+    return () => { if (entry.count > 0) entry.count--; };
   }
   function clientIdentity(req) {
     const peer = canonicalAddress(req.socket.remoteAddress);
     if (trustedProxy === 'none') return peer ?? 'unknown';
     if (!peer || !proxyNetworks.check(peer, isIP(peer) === 4 ? 'ipv4' : 'ipv6')) fail(400, 'invalid_client_identity', 'Trusted proxy connection required');
-    const client = canonicalAddress(req.headers['cf-connecting-ip']);
+    // A caller can invent the addresses before the last one, which the trusted proxy itself appended.
+    const client = canonicalAddress(trustedProxy === 'render' ? req.headers['cf-connecting-ip'] : req.headers['x-forwarded-for']?.split(',').at(-1).trim());
     if (!client) fail(400, 'invalid_client_identity', 'Trusted proxy client address required');
     return client;
   }
@@ -186,7 +208,9 @@ export function createBudgetServer(options) {
   const admitAuthentication = admission(8, 2);
   const admitAnonymousBody = admission(8, 2);
   const admitAuthenticatedBody = admission(4, 2);
-  const admitKdf = admission(2, 2);
+  // Two password checks run at a time and the others wait their turn. Admission above bounds the wait,
+  // so someone guessing passwords no longer turns away the household's own correct sign-in.
+  const kdfQueue = { active: 0, waiting: [] };
   const iso = () => new Date(now()).toISOString();
   const membership = (budgetId, userId, ownerOnly = false) => {
     const row = sql('SELECT b.*,m.role FROM budgets b JOIN members m ON m.budget_id=b.id WHERE b.id=? AND m.user_id=?').get(budgetId, userId);
@@ -202,8 +226,11 @@ export function createBudgetServer(options) {
       operationId: row.operation_id, role: budget.role };
   }
   const kdf = async (secret, salt) => {
-    const release = admitKdf('password');
-    try { return Buffer.from(await derive(secret, salt, 64, KDF)); } finally { release(); }
+    if (kdfQueue.active >= 2) await new Promise(turn => kdfQueue.waiting.push(turn)); else kdfQueue.active++;
+    try { return Buffer.from(await derive(secret, salt, 64, KDF)); } finally {
+      const next = kdfQueue.waiting.shift();
+      if (next) next(); else kdfQueue.active--;
+    }
   };
   async function newUserCredentials(name, secret) {
     const salt = randomBytes(16).toString('hex');
@@ -261,21 +288,34 @@ export function createBudgetServer(options) {
       const receipt = sql('SELECT * FROM operations WHERE budget_id=? AND operation_id=?').get(budgetId, input.operationId);
       if (receipt) {
         if (receipt.author_id !== user.id || receipt.request_hash !== fingerprint) fail(409, 'operation_reused', 'Operation ID was used for different content');
-        return { ...JSON.parse(receipt.result), role: budget.role };
+        return { ...JSON.parse(receipt.result), payload: input.payload, role: budget.role };
       }
-      if (budget.revision !== input.expectedRevision) fail(409, 'revision_conflict', 'Budget changed; review the current snapshot', snapshot(budget));
-      // octet_length reads each receipt's size from its row header. length(CAST(result AS BLOB)) gave the same
-      // byte count but loaded every stored receipt body, of this household and then of the whole service, on each commit.
-      const used = sql('SELECT count(*) AS n,coalesce(sum(octet_length(result)),0) AS bytes FROM operations WHERE budget_id=?').get(budgetId);
-      const allUsed = sql('SELECT coalesce(sum(octet_length(result)),0) AS bytes FROM operations').get();
-      if (used.n >= 10000 || used.bytes + Buffer.byteLength(encoded) + 4096 >= 256 * 1024 * 1024 ||
-        allUsed.bytes + Buffer.byteLength(encoded) + 4096 >= 1024 * 1024 * 1024) fail(507, 'storage_limit', 'Budget storage limit reached; contact the operator');
+      // After a server backup is restored, the same number can stand for other contents. A client that
+      // says which snapshot it edited is then asked to review, instead of silently replacing it.
+      const base = sql('SELECT created_at FROM snapshots WHERE budget_id=? AND revision=?').get(budgetId, budget.revision);
+      if (budget.revision !== input.expectedRevision || (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== base?.created_at)) {
+        fail(409, 'revision_conflict', 'Budget changed; review the current snapshot', snapshot(budget));
+      }
+      // octet_length reads each size from its row header, without loading the stored budgets.
+      const used = sql('SELECT coalesce(sum(octet_length(payload)),0) AS bytes FROM snapshots').get();
+      if (used.bytes + Buffer.byteLength(encoded) >= SERVICE_STORAGE) fail(507, 'storage_limit', 'The service has no storage left; contact the operator');
       const next = budget.revision + 1;
       sql('INSERT INTO snapshots(budget_id,revision,payload,author_id,summary,created_at,operation_id) VALUES(?,?,?,?,?,?,?)').run(budgetId, next, encoded, user.id, summary, iso(), input.operationId);
       sql('UPDATE budgets SET revision=? WHERE id=?').run(next, budgetId);
       const result = snapshot({ ...budget, revision: next });
-      sql('INSERT INTO operations(budget_id,operation_id,author_id,request_hash,result) VALUES(?,?,?,?,?)').run(budgetId, input.operationId, user.id, fingerprint, JSON.stringify(result));
+      sql('INSERT INTO operations(budget_id,operation_id,author_id,request_hash,result) VALUES(?,?,?,?,?)').run(budgetId, input.operationId, user.id, fingerprint, JSON.stringify({ ...result, payload: undefined }));
+      // A household never stops syncing because it has been used for years. The oldest receipts go: a retry
+      // that old names a revision long gone, so it is reviewed as a conflict and never applied unseen.
+      sql(`DELETE FROM operations WHERE budget_id=?1 AND rowid<=(SELECT rowid FROM operations WHERE budget_id=?1 ORDER BY rowid DESC LIMIT 1 OFFSET ${RECEIPT_LIMIT})`).run(budgetId);
       sql('DELETE FROM snapshots WHERE budget_id=? AND revision<=?').run(budgetId, next - historyLimit);
+      // Very large budgets keep as much history as fits, and always the last few revisions.
+      let bytes = 0;
+      for (const row of sql('SELECT revision,octet_length(payload) AS bytes FROM snapshots WHERE budget_id=? ORDER BY revision DESC').all(budgetId)) {
+        bytes += row.bytes;
+        if (bytes <= BUDGET_STORAGE || row.revision > next - 5) continue;
+        sql('DELETE FROM snapshots WHERE budget_id=? AND revision<=?').run(budgetId, row.revision);
+        break;
+      }
       return result;
     });
   }
@@ -307,9 +347,14 @@ export function createBudgetServer(options) {
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     if (secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     try {
-      const url = new URL(req.url, 'http://internal.invalid');
-      const path = url.pathname;
-      if (req.method === 'GET' && path === '/health') return send(res, 200, { ok: true });
+      if (!URL.canParse(req.url, 'http://internal.invalid')) fail(400, 'invalid_request', 'Invalid address');
+      const path = new URL(req.url, 'http://internal.invalid').pathname;
+      if (req.method === 'GET' && path === '/health') {
+        // Healthy means the database answers and every household still has its current budget.
+        const missing = sql('SELECT count(*) AS n FROM budgets b LEFT JOIN snapshots s ON s.budget_id=b.id AND s.revision=b.revision WHERE s.revision IS NULL').get().n;
+        if (missing) { log(`Health check: ${missing} household(s) have no current budget in this database.`); return send(res, 503, { ok: false }); }
+        return send(res, 200, { ok: true });
+      }
       if (!path.startsWith('/api/')) return await staticFile(req, res, path);
       const native = req.headers['x-budget-client'] === 'native';
       if (native && req.headers.origin !== undefined) fail(403, 'invalid_origin', 'Native requests must not contain Origin');
@@ -319,21 +364,23 @@ export function createBudgetServer(options) {
       const user = authenticate(req, native);
       // The cookie may have changed since this page loaded. Never commit a
       // queued edit to a shared household under another member's identity.
-      if (req.headers['x-budget-account'] !== undefined && req.headers['x-budget-account'] !== user?.id) {
+      if (user && req.headers['x-budget-account'] !== undefined && req.headers['x-budget-account'] !== user.id) {
         fail(401, 'account_changed', 'The signed-in account has changed. Sign in again.');
       }
+      const network = limitIdentity(identity);
       const authRoute = ['/api/setup', '/api/login', '/api/invites/accept'].includes(path) && req.method === 'POST';
       if (user) throttle(authenticatedRate, user.id, 1200, 60000);
-      else if (!authRoute) throttle(anonymousRate, identity, 1200, 60000);
+      else if (!authRoute) throttle(anonymousRate, network, 1200, 60000);
       const readBody = async (limit = AUTH_BODY_LIMIT) => {
-        const input = await body(req, user, identity, limit);
+        const input = await body(req, user, network, limit);
         // The session can expire or be signed out while the client uploads the body.
         if (user && !authenticate(req, native)) fail(401, 'authentication_required', 'Sign in required');
         return input;
       };
       if (authRoute) {
-        throttle(authenticationRate, `${path}:${identity}`, 10);
-        releaseAuthentication = admitAuthentication(identity);
+        // Only failed attempts use up the allowance, so signing in on many devices is never locked out.
+        const succeeded = throttle(authenticationRate, `${path}:${network}`, 10);
+        releaseAuthentication = admitAuthentication(network);
         const input = await readBody();
         if (path === '/api/setup') {
           if (sql('SELECT 1 FROM users LIMIT 1').get()) fail(409, 'already_setup', 'Setup is already complete');
@@ -344,6 +391,7 @@ export function createBudgetServer(options) {
             if (sql('SELECT 1 FROM users LIMIT 1').get()) fail(409, 'already_setup', 'Setup is already complete');
             insertUser(credentials);
           });
+          succeeded();
           return send(res, 201, session(credentials, native, res));
         }
         if (path === '/api/login') {
@@ -352,6 +400,7 @@ export function createBudgetServer(options) {
           const calculated = await kdf(secret, found?.salt ?? 'a37e3bc6cc89ad7394322d60317fe155');
           const expected = found ? Buffer.from(found.password_hash, 'hex') : Buffer.alloc(64);
           if (!timingSafeEqual(calculated, expected) || !found) fail(401, 'invalid_credentials', 'Invalid username or password');
+          succeeded();
           return send(res, 200, session(found, native, res, user));
         }
         text(input.code, 'invitation code', 32, 128);
@@ -376,11 +425,29 @@ export function createBudgetServer(options) {
           sql("INSERT INTO members(budget_id,user_id,role) VALUES(?,?,'editor') ON CONFLICT(budget_id,user_id) DO NOTHING").run(invite.budget_id, joining.id);
           sql('UPDATE invites SET used=1 WHERE id=?').run(invite.id);
         });
+        succeeded();
         const result = user ? { user: publicUser(user) } : session(joining, native, res);
         return send(res, 200, { ...result, budgetId: invite.budget_id });
       }
       if (!user) fail(401, 'authentication_required', 'Sign in required');
       if (path === '/api/me' && req.method === 'GET') return send(res, 200, { user: publicUser(user) });
+      if (path === '/api/password' && req.method === 'POST') {
+        const changed = throttle(authenticationRate, `${path}:${user.id}`, 10);
+        releaseAuthentication = admitAuthentication(user.id);
+        const input = await readBody(); const current = text(input.current, 'current password', 1, 256);
+        const replacement = password(input.password);
+        const calculated = await kdf(current, user.salt);
+        if (!timingSafeEqual(calculated, Buffer.from(user.password_hash, 'hex'))) fail(403, 'invalid_credentials', 'The current password is not right');
+        const next = await newUserCredentials(user.username, replacement);
+        transaction(() => {
+          // Every other device signs in again, which is the point when a password may be known to someone else.
+          const updated = sql('UPDATE users SET salt=?,password_hash=? WHERE id=? AND password_hash=?').run(next.salt, next.password_hash, user.id, user.password_hash);
+          if (!updated.changes) fail(409, 'password_changed', 'The password was changed on another device. Sign in again.');
+          sql('DELETE FROM sessions WHERE user_id=? AND token_hash<>?').run(user.id, user.token_hash);
+        });
+        changed();
+        return send(res, 200, { ok: true });
+      }
       if (path === '/api/logout' && req.method === 'POST') {
         await readBody();
         sql('DELETE FROM sessions WHERE token_hash=?').run(user.token_hash);
@@ -400,6 +467,8 @@ export function createBudgetServer(options) {
           const slot = input.slot === undefined ? null : passcodeSlot(input.slot);
           const result = transaction(() => {
             if (sql('SELECT 1 FROM budgets WHERE id=?').get(input.id)) fail(409, 'budget_exists', 'Budget ID is already in use');
+            // One account must not use up every household this service can hold.
+            if (sql("SELECT count(*) AS n FROM members WHERE user_id=? AND role='owner'").get(user.id).n >= OWNED_LIMIT) fail(403, 'household_limit', `An account can own at most ${OWNED_LIMIT} households`);
             if (sql('SELECT count(*) AS n FROM budgets').get().n >= 16) fail(507, 'storage_limit', 'Household budget limit reached');
             sql('INSERT INTO budgets(id,name,revision) VALUES(?,?,1)').run(input.id, name);
             sql("INSERT INTO members(budget_id,user_id,role) VALUES(?,?,'owner')").run(input.id, user.id);
@@ -492,6 +561,10 @@ export function createBudgetServer(options) {
       }
       if (route === 'invites') {
         membership(budgetId, user.id, true);
+        if (req.method === 'GET' && !item) {
+          const invites = sql('SELECT id,recipient,expires_at FROM invites WHERE budget_id=? AND used=0 AND expires_at>? ORDER BY expires_at').all(budgetId, now());
+          return send(res, 200, { invites: invites.map(row => ({ id: row.id, recipient: row.recipient, expiresAt: new Date(row.expires_at).toISOString() })) });
+        }
         if (req.method === 'POST' && !item) {
           throttle(invitationRate, user.id, 30, 3600000);
           const input = await readBody(); const recipient = username(input.recipient);
@@ -518,6 +591,7 @@ export function createBudgetServer(options) {
         return send(res, error.status, { error: { code: error.code, message: error.message }, ...(error.current ? { current: error.current } : {}) });
       }
       // Never log request bodies, credential material, ciphertext or database exception details.
+      log(`500 ${req.method} ${String(req.url).split('?')[0].replace(/[0-9A-Za-z-]{20,}/g, ':id').slice(0, 80)} ${/^[A-Z_0-9]{1,40}$/.test(error?.code) ? error.code : 'ERROR'}${Number.isInteger(error?.errcode) ? ` ${error.errcode}` : ''}`);
       send(res, 500, { error: { code: 'internal_error', message: 'The service could not complete this request' } });
     } finally { releaseAuthentication?.(); }
   });

@@ -334,7 +334,7 @@ test('full client-rate maps admit new identities with enforced overflow quotas a
   const f = await fixture(t, { trustedProxy: 'render', renderEnvironment: true });
   // Generated identities exercise the real bounded maps without KDF work or a production test hook.
   for (let i = 0; i < 10000; i++) {
-    const address = `2001:db8::${(i + 1).toString(16)}`;
+    const address = `2001:db8:0:${(i + 1).toString(16)}::1`; // one network each: a /64 shares its allowance
     const result = await f.request('POST', '/api/login', { username: '!', password }, undefined, { 'CF-Connecting-IP': address });
     assert.equal(result.status, 400, `generated identity ${i} must retain its initial allowance`);
   }
@@ -377,14 +377,16 @@ test('concurrent password hashing has bounded admission and releases capacity af
     const first = f.request('POST', '/api/login', { username: ownerName, password }, undefined, { 'CF-Connecting-IP': '192.0.2.1' });
     const second = f.request('POST', '/api/login', { username: ownerName, password }, undefined, { 'CF-Connecting-IP': '192.0.2.2' });
     await started;
-    const denied = await f.request('POST', '/api/login', { username: ownerName, password }, undefined, { 'CF-Connecting-IP': '192.0.2.3' });
-    assert.equal(denied.status, 503);
-    assert.equal(denied.data.error.code, 'service_busy');
-    assert.equal(kdfs, 2, 'a rejected request must never enqueue a KDF');
+    // Eight sign-ins are admitted at once and two are checked at a time. A correct one waits; it is not refused.
+    const waiting = [3, 4, 5, 6, 7, 8].map(n => f.request('POST', '/api/login', { username: ownerName, password: n === 8 ? password : 'wrong password 123' }, undefined, { 'CF-Connecting-IP': `192.0.2.${n}` }));
+    const more = Promise.all([9, 10, 11, 12].map(n => f.request('POST', '/api/login', { username: ownerName, password }, undefined, { 'CF-Connecting-IP': `192.0.2.${n}` })));
     assert.deepEqual((await Promise.all([first, second])).map(result => result.status), [200, 200]);
+    const outcomes = [...await Promise.all(waiting), ...await more];
+    for (const result of outcomes) assert.ok([200, 401, 503].includes(result.status), String(result.status));
+    assert.ok(outcomes.filter(result => result.status !== 503).length >= 6, 'admitted sign-ins wait their turn');
+    assert.equal(kdfs, 2 + outcomes.filter(result => result.status !== 503).length, 'a refused request never starts a password check');
     assert.equal((await f.request('POST', '/api/login', { username: ownerName, password }, undefined,
-      { 'CF-Connecting-IP': '192.0.2.3' })).status, 200);
-    assert.equal(kdfs, 3);
+      { 'CF-Connecting-IP': '192.0.2.3' })).status, 200, 'the queue is empty again');
   } finally { hook.disable(); }
 });
 
@@ -472,24 +474,104 @@ test('revocation cancels invitations issued before removal and retry IDs remain 
   assert.equal((await f.request('GET', `/api/budgets/${budget.id}`, undefined, editor.token)).status, 404);
 });
 
-test('receipt quota rejects new writes while preserving old idempotent acknowledgements', async t => {
+test('years of commits never stop a household from syncing, and receipts keep no copy of the budget', async t => {
   const f = await fixture(t); const owner = await f.setup(); const budget = await f.create(owner.token);
-  const body = { operationId: 'fixture-last-safe-operation', expectedRevision: 1, payload, summary: 'Updated budget' };
+  const body = { operationId: 'fixture-last-safe-operation', expectedRevision: 1, payload: { ciphertext: 'x'.repeat(5000) }, summary: 'Updated budget' };
   assert.equal((await f.request('POST', `/api/budgets/${budget.id}/commits`, body, owner.token)).status, 200);
-  // Seed only generated receipt metadata: exercise capacity without thousands of HTTP calls or huge payloads.
   const fixtureDb = new DatabaseSync(join(f.dir, 'data', 'budget.sqlite'));
   try {
+    const stored = fixtureDb.prepare('SELECT result FROM operations').get().result;
+    assert.ok(stored.length < 600 && !stored.includes('xxxx'), 'the receipt holds no payload');
     fixtureDb.prepare(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<9999)
       INSERT INTO operations(budget_id,operation_id,author_id,request_hash,result)
       SELECT ?, 'fixture-quota-'||x, ?, 'fixture-hash', '{}' FROM n`).run(budget.id, owner.user.id);
+    const retry = await f.request('POST', `/api/budgets/${budget.id}/commits`, body, owner.token);
+    assert.equal(retry.status, 200); assert.equal(retry.data.revision, 2); assert.deepEqual(retry.data.payload, body.payload);
+    const next = await f.request('POST', `/api/budgets/${budget.id}/commits`, {
+      operationId: 'fixture-over-capacity', expectedRevision: 2, payload, summary: 'Updated budget' }, owner.token);
+    assert.equal(next.status, 200); assert.equal(next.data.revision, 3);
+    assert.equal(fixtureDb.prepare('SELECT count(*) AS n FROM operations').get().n, 10000);
+    // The oldest receipt is gone. Its retry is offered for review, never applied a second time.
+    const stale = await f.request('POST', `/api/budgets/${budget.id}/commits`, body, owner.token);
+    assert.equal(stale.status, 409); assert.equal(stale.data.error.code, 'revision_conflict');
   } finally { fixtureDb.close(); }
-  const exceeded = await f.request('POST', `/api/budgets/${budget.id}/commits`, {
-    operationId: 'fixture-over-capacity', expectedRevision: 2, payload: { ciphertext: 'never-accepted' }, summary: 'Updated budget',
-  }, owner.token);
-  assert.equal(exceeded.status, 507); assert.equal(exceeded.data.error.code, 'storage_limit');
+});
+
+test('receipts written by an earlier version give up their copy of the budget and still answer a retry', async t => {
+  const f = await fixture(t); const owner = await f.setup(); const budget = await f.create(owner.token);
+  const body = { operationId: 'fixture-earlier-receipt', expectedRevision: 1, payload, summary: 'Updated budget' };
+  await f.request('POST', `/api/budgets/${budget.id}/commits`, body, owner.token);
+  const fixtureDb = new DatabaseSync(join(f.dir, 'data', 'budget.sqlite'));
+  try {
+    fixtureDb.exec(`UPDATE operations SET result=json_set(result,'$.payload',json('{"ciphertext":"old copy"}')); PRAGMA user_version=0`);
+    await f.restart();
+    assert.ok(!fixtureDb.prepare('SELECT result FROM operations').get().result.includes('old copy'));
+  } finally { fixtureDb.close(); }
   const retry = await f.request('POST', `/api/budgets/${budget.id}/commits`, body, owner.token);
-  assert.equal(retry.status, 200); assert.equal(retry.data.revision, 2);
-  assert.equal((await f.request('GET', `/api/budgets/${budget.id}`, undefined, owner.token)).data.revision, 2);
+  assert.equal(retry.status, 200); assert.deepEqual(retry.data.payload, payload);
+});
+
+test('a commit made on other contents of the same revision is a conflict, as after a restored server backup', async t => {
+  const f = await fixture(t); const owner = await f.setup(); const budget = await f.create(owner.token);
+  const before = (await f.request('GET', `/api/budgets/${budget.id}`, undefined, owner.token)).data;
+  const commit = (operationId, extra) => f.request('POST', `/api/budgets/${budget.id}/commits`, { operationId, expectedRevision: 1, payload, summary: 'Updated budget', ...extra }, owner.token);
+  const other = await commit('fixture-other-contents', { expectedUpdatedAt: '2020-01-01T00:00:00.000Z' });
+  assert.equal(other.status, 409); assert.equal(other.data.error.code, 'revision_conflict'); assert.equal(other.data.current.revision, 1);
+  const same = await commit('fixture-same-contents', { expectedUpdatedAt: before.updatedAt });
+  assert.equal(same.status, 200);
+  assert.equal((await commit('fixture-same-contents', {})).status, 200, 'an older request for the same edit is still a retry');
+});
+
+test('an IPv6 network shares one sign-in allowance, and only failures use it up', async t => {
+  const f = await fixture(t, { trustedProxy: 'forwarded-for' }); const setup = await f.request('POST', '/api/setup', { setupToken, username: ownerName, password }, undefined, { 'X-Forwarded-For': '203.0.113.1' });
+  assert.equal(setup.status, 201);
+  const login = (address, secret) => f.request('POST', '/api/login', { username: ownerName, password: secret }, undefined, { 'X-Forwarded-For': address });
+  for (let i = 0; i < 12; i++) assert.equal((await login('198.51.100.7', password)).status, 200);
+  for (let i = 0; i < 10; i++) assert.equal((await login(`2001:db8:1:2::${i + 1}`, 'wrong password 123')).status, 401);
+  assert.equal((await login('2001:db8:1:2:ffff::1', password)).status, 429);
+  assert.equal((await login('2001:db8:1:3::1', password)).status, 200);
+  // Only the address the proxy itself added counts. Anything before it is the caller's own claim.
+  assert.equal((await login('198.51.100.9, 2001:db8:1:2::77', password)).status, 429);
+  assert.equal((await f.request('GET', '/api/me')).status, 400);
+});
+
+test('health reports a database that lost its budgets, and failures are logged without private details', async t => {
+  const lines = []; const f = await fixture(t, { log: line => lines.push(line) });
+  assert.match(lines[0], /no account yet/);
+  const owner = await f.setup(); const budget = await f.create(owner.token);
+  assert.equal((await f.request('GET', '/health')).status, 200);
+  const fixtureDb = new DatabaseSync(join(f.dir, 'data', 'budget.sqlite'));
+  try { fixtureDb.exec('DELETE FROM snapshots'); assert.equal((await f.request('GET', '/health')).status, 503); fixtureDb.exec('DROP TABLE snapshots'); } finally { fixtureDb.close(); }
+  assert.equal((await f.request('GET', `/api/budgets/${budget.id}`, undefined, owner.token)).status, 500);
+  assert.match(lines.at(-1), /^500 GET \/api\/budgets\/:id /); assert.ok(!lines.join().includes(budget.id) && !lines.join().includes(owner.token));
+  assert.equal((await new Promise(done => httpRequest(f.base + '/', { path: '//' }, res => { res.resume(); done(res); }).end())).statusCode, 400);
+});
+
+test('a password can be changed, which signs out every other device', async t => {
+  const f = await fixture(t); const owner = await f.setup();
+  const second = (await f.request('POST', '/api/login', { username: ownerName, password })).data, next = 'another password 123';
+  assert.equal((await f.request('POST', '/api/password', { current: 'not this one', password: next }, owner.token)).status, 403);
+  assert.equal((await f.request('POST', '/api/password', { current: password, password: 'short' }, owner.token)).status, 400);
+  assert.equal((await f.request('POST', '/api/password', { current: password, password: next }, owner.token)).status, 200);
+  assert.equal((await f.request('GET', '/api/me', undefined, owner.token)).status, 200);
+  assert.equal((await f.request('GET', '/api/me', undefined, second.token)).status, 401);
+  assert.equal((await f.request('POST', '/api/login', { username: ownerName, password })).status, 401);
+  assert.equal((await f.request('POST', '/api/login', { username: ownerName, password: next })).status, 200);
+});
+
+test('an owner sees and cancels waiting invitations, and one account cannot take every household', async t => {
+  const f = await fixture(t); const owner = await f.setup(); const budget = await f.create(owner.token); const editor = await f.joinUser(owner, budget);
+  const path = `/api/budgets/${budget.id}/invites`;
+  const invite = (await f.request('POST', path, { recipient: 'waiting@example.invalid' }, owner.token)).data;
+  const listed = await f.request('GET', path, undefined, owner.token);
+  assert.deepEqual(listed.data.invites, [invite.invite]); assert.ok(!JSON.stringify(listed.data).includes(invite.code));
+  assert.equal((await f.request('GET', path, undefined, editor.token)).status, 403);
+  await f.request('DELETE', `${path}/${invite.invite.id}`, {}, owner.token);
+  assert.deepEqual((await f.request('GET', path, undefined, owner.token)).data.invites, []);
+  for (let i = 0; i < 6; i++) assert.equal((await f.request('POST', '/api/budgets', { id: randomUUID(), name: 'Mine', payload }, editor.token)).status, 201);
+  const refused = await f.request('POST', '/api/budgets', { id: randomUUID(), name: 'Mine', payload }, editor.token);
+  assert.equal(refused.status, 403); assert.equal(refused.data.error.code, 'household_limit');
+  assert.equal((await f.request('POST', '/api/budgets', { id: randomUUID(), name: 'Second', payload }, owner.token)).status, 201);
 });
 
 test('outstanding invitation capacity is bounded and expired rows stop consuming it', async t => {
