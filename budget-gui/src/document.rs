@@ -9,7 +9,7 @@ pub fn save_checked(db: &BudgetDb, path: &Path, password: Option<&str>, expected
 
 fn check_expected(path: &Path, expected: Option<&[u8]>) -> Result<(), String> {
     if let Some(expected) = expected {
-        match std::fs::read(path) {
+        match bgt::read_file_bytes(path) {
             Ok(current) if current != expected => {
                 return Err("The budget file changed on disk since it was opened. Use Save as to keep your edits in a separate file, or reopen it to load the other changes.".into());
             }
@@ -27,8 +27,7 @@ fn save_generated(path: &Path, expected: Option<&[u8]>, generate: impl FnOnce() 
     let text = generate()?;
     // Password derivation deliberately takes work. Recheck after it, so another writer's
     // change during encryption is not overwritten or relegated to a backup unasked.
-    check_expected(path, expected)?;
-    bgt::save_file(path, &text)?;
+    bgt::save_if_unchanged(path, &text, expected)?;
     Ok(bgt::latin1_encode(&text))
 }
 
@@ -49,6 +48,19 @@ mod tests {
         });
         assert!(result.unwrap_err().contains("changed on disk"));
         assert_eq!(std::fs::read(&path).unwrap(), b"other writer's budget");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_new_destination_created_during_password_encryption_is_preserved() {
+        let path = temp_file();
+        let result = save_generated(&path, None, || {
+            std::fs::write(&path, b"created by another writer").unwrap();
+            Ok("new encrypted file".into())
+        });
+        assert!(result.unwrap_err().contains("changed on disk"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"created by another writer");
+        assert!(bgt::list_backups(&path).is_empty());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

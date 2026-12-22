@@ -39,10 +39,12 @@ fn check_payment_input(db: &BudgetDb, payment: &Payment, id: Option<i32>) -> Res
         && !original.is_some_and(|p| p.is_tentative() && p.end_mode() == END_MODE_LOAN_PAID) {
         return Err("A loan payment cannot be tentative. Clear Tentative or choose another end condition.".into());
     }
-    let except = idx;
-    if !db.is_valid_description(&payment.description, except) || !db.is_valid_category(payment.category.as_deref(), except) {
-        return Err("Payment descriptions and categories conflict.".into());
+    if payment.is_sticky() && payment.end_mode() == END_MODE_LOAN_PAID
+        && !original.is_some_and(|p| p.is_sticky() && p.end_mode() == END_MODE_LOAN_PAID) {
+        return Err("A loan payment cannot carry changed amounts forward: the loan would be overpaid. Clear that option or choose another end condition.".into());
     }
+    let except = idx;
+    check_names(db, payment, except)?;
     // An existing payment's unchanged legacy amount may lie outside the range; keep it editable.
     let unchanged_amount = idx
         .is_some_and(|i| db.payments[i].amount.to_bits() == payment.amount.to_bits());
@@ -53,6 +55,18 @@ fn check_payment_input(db: &BudgetDb, payment: &Payment, id: Option<i32>) -> Res
         return Err(SAME_CATEGORY_ERROR.into());
     }
     validate_loan(payment)?;
+    Ok(())
+}
+
+/// The file format tells a category from a payment by its name, so one name cannot be both.
+pub fn check_names(db: &BudgetDb, payment: &Payment, except: Option<usize>) -> Result<(), String> {
+    let short = |name: &str| name.chars().take(60).collect::<String>();
+    if !db.is_valid_description(&payment.description, except) {
+        return Err(format!("\u{201c}{0}\u{201d} is already the name of a category. Use a longer name, such as \u{201c}{0} payment\u{201d}.", short(&payment.description)));
+    }
+    if !db.is_valid_category(payment.category.as_deref(), except) {
+        return Err(format!("\u{201c}{}\u{201d} is already the name of a payment, so it cannot be a category too. Use a different category.", short(payment.category.as_deref().unwrap_or(""))));
+    }
     Ok(())
 }
 
@@ -77,7 +91,10 @@ pub fn validate_payment(p: &Payment) -> Result<(), String> {
     if p.end_mode() == END_MODE_DATE && p.end_date < p.start_date { return Err("Payment ends before it starts.".into()); }
     if !(0..=100000).contains(&p.grace_period_days) { return Err("Grace period is out of range.".into()); }
     for date in p.opt.iter().map(|o| o.date).chain(p.flag.iter().map(|f| f.date)) { valid_date(date)?; }
-    for n in &p.note { if n.date != crate::URL_NOTE_DATE { valid_date(n.date)?; } if n.note.len() > 65536 { return Err("Note is too long.".into()); } }
+    for n in &p.note {
+        if n.date != crate::URL_NOTE_DATE { valid_date(n.date)?; }
+        if n.note.len() > 65536 { return Err("Note is too long.".into()); }
+    }
     for h in &p.hilighting { if h.date != crate::DEFAULT_COLOR_DATE { valid_date(h.date)?; } }
     if p.end_mode() == END_MODE_LOAN_PAID && (p.loan_amount <= 0.0 || p.amount == 0.0) { return Err("Loan needs positive principal and nonzero payment.".into()); }
     validate_schedule_bounds(p)
@@ -158,12 +175,29 @@ pub fn change_transaction(db: &mut BudgetDb, id: i32, date: i32, amount: f64, no
         proposed.set_custom_amount(date, amount);
         validate_loan(&proposed)?;
         preserve_future_amount(db, i, date, &mut proposed)?;
+        loan_keeps_earlier(db.today, &db.payments[i], &proposed, date)?;
     }
     validate_loan(&proposed)?;
     proposed.set_note(date, if note.trim().is_empty() { None } else { Some(note) });
     proposed.set_flag(date, flag);
     db.replace_payment(i, proposed);
     Ok(())
+}
+
+/// Dated loan amounts come off the principal before the regular payments are placed, so one larger than
+/// what is still owed on its date would shrink or remove earlier payments, paid ones included.
+fn loan_keeps_earlier(today: i32, original: &Payment, proposed: &Payment, date: i32) -> Result<(), String> {
+    if original.end_mode() != END_MODE_LOAN_PAID { return Ok(()); }
+    let mut last = Cal::from_int(date);
+    last.add(Field::Day, -1);
+    let from = history_start(original)?;
+    if from > last.get() { return Ok(()); }
+    let earlier = |p: &Payment| schedule_snapshot(today, std::slice::from_ref(p), from, last.get());
+    let before = earlier(original)?;
+    if before == earlier(proposed)? { return Ok(()); }
+    let owed = proposed.loan_amount.abs() - before.values().map(|v| v.1).sum::<f64>().abs();
+    Err(format!("Only {} is still owed on this loan by {}, so this payment cannot be larger than that.",
+        crate::numfmt::format_frac2(owed.max(0.0)), crate::date::sdate(date)))
 }
 
 /// Change the selected occurrence and every later one to `amount` by splitting the payment there,
@@ -252,30 +286,46 @@ fn put_payment_from(db: &mut BudgetDb, edited: Payment, id: i32, date: i32) -> R
     let i = db.get_by_id(id).ok_or("This payment no longer exists.")?;
     let original = db.payments[i].clone();
     let cut = cut(&original, date);
-    let Some((k, nominal)) = cut.first.filter(|&(k, _)| k > 0) else { return put_payment(db, edited, Some(id)) };
+    let k = cut.first.map_or(0, |(k, _)| k);
+    // Without an earlier regular occurrence the whole record is "from the date on", unless dated
+    // transactions come before it (moved ones, or a month end kept by an earlier split).
+    let whole = k == 0 && earlier_unchanged(db.today, &original, &edited, date)?;
+    if whole { return put_payment(db, edited, Some(id)); }
     validate_future_payment(&original)?;
+    if cut.first.is_none() {
+        // The regular schedule ended before the date: only moved or added transactions follow it.
+        if !edited.is_same_schedule(&Payment { disabled: edited.disabled, ..original.clone() }) { return Err(CANNOT_SPLIT.into()); }
+        let mut earlier = original.clone();
+        retain_dated(&mut earlier, |d| d < date);
+        let later = dated_part(&edited, |d| d >= date).ok_or_else(|| no_occurrences_from(date))?;
+        check_split_names(&earlier, &later)?;
+        return Ok(commit_split(db, i, Some(earlier), later));
+    }
     if edited.end_mode() == END_MODE_LOAN_PAID && (edited.is_sticky() || edited.is_tentative() || edited.amount == 0.0
         || edited.amount.is_sign_negative() != original.amount.is_sign_negative()) {
         return Err("A loan changed from a date onward needs a nonzero payment in its existing direction, without sticky or tentative scheduling. Apply it to all occurrences instead.".into());
     }
     let today = db.today;
     let from = history_start(&original)?.min(cut.boundary);
-    let mut last = Cal::from_int(cut.boundary);
+    let mut last = Cal::from_int(date);
     last.add(Field::Day, -1);
     let before = schedule_snapshot(today, std::slice::from_ref(&original), from, last.get())?;
-    let earlier = earlier_part(&original, &cut);
+    let earlier = if k > 0 { earlier_part(&original, &cut) } else { dated_part(&original, |d| d < cut.boundary).ok_or(CANNOT_SPLIT)? };
     let paid = loan_paid(&original, &before, cut.boundary);
     // An unchanged recurrence continues the same dates; a changed one is followed from the date.
     // Either way a number of payments counts the ones already made before the date.
     let same_recurrence = edited.start_date == original.start_date && edited.freq_type == original.freq_type
         && edited.frequency == original.frequency;
-    let first = if same_recurrence { (k, nominal) } else {
+    let first = if same_recurrence { cut.first.expect("checked above") } else if let Some(moved) = moved_first(&original, &edited, k, date) { moved } else {
         // Counted and loan schedules are open-ended here; `later_part` applies their limits.
         let mut schedule = edited.clone();
         if matches!(schedule.end_mode(), END_MODE_LOAN_PAID | END_MODE_N_PAYS) { schedule.set_end_mode(END_MODE_INDEFINITE); }
         self::cut(&schedule, date).first.ok_or_else(|| no_occurrences_from(date))?
     };
-    let mut later = later_part(&edited, &cut, first, k, paid, None, &BTreeSet::new())?;
+    // "One time" from a later date is that date's payment alone, not a count the earlier ones used up.
+    let one_time = |p: &Payment| p.end_mode() == END_MODE_N_PAYS && p.n_pays == 1;
+    let made = if one_time(&edited) && !one_time(&original) { 0 } else { k };
+    let mut later = later_part(&edited, &cut, first, made, paid, None, &BTreeSet::new())?;
     // A sticky payment carries its last dated amount into the new record unless the amount changed.
     if original.is_sticky() && later.is_sticky() && !later.is_tentative() && edited.amount == original.amount {
         let carried = original.amount_before_date(cut.boundary);
@@ -286,17 +336,74 @@ fn put_payment_from(db: &mut BudgetDb, edited: Payment, id: i32, date: i32) -> R
         }
     }
     validate_future_payment(&later)?;
-    // The two records now coexist, so a description may not be the other's category (the editor only
-    // compared the edit with other payments); a reload would silently rename the category.
+    check_split_names(&earlier, &later)?;
+    // Everything before the date stays. The new record may begin before it only where the edit moved
+    // the date's own occurrence there.
+    let kept = schedule_snapshot(today, std::slice::from_ref(&earlier), from, last.get())?;
+    let mut first_day = Cal::from_int(actual_date(&later, first.1).min(date));
+    first_day.add(Field::Day, -1);
+    let early = if from <= first_day.get() { schedule_snapshot(today, std::slice::from_ref(&later), from, first_day.get())? } else { BTreeMap::new() };
+    if before != kept || !early.is_empty() { return Err(CANNOT_SPLIT.into()); }
+    Ok(commit_split(db, i, Some(earlier), later))
+}
+const CANNOT_SPLIT: &str = "This change cannot keep the earlier transactions unchanged. Apply it to all occurrences instead.";
+
+/// The two records of a split coexist, so a description may not be the other's category (the editor
+/// only compared the edit with other payments); a reload would silently rename the category.
+fn check_split_names(earlier: &Payment, later: &Payment) -> Result<(), String> {
     if later.category.as_deref() == Some(earlier.description.as_str()) || earlier.category.as_deref() == Some(later.description.as_str()) {
         return Err(format!("From a date onward, the earlier transactions stay named \"{}\"{}. Choose a different description or category, or apply the change to all occurrences.",
             earlier.description, earlier.category.as_deref().map_or_else(String::new, |c| format!(" in category \"{c}\""))));
     }
-    let after = schedule_snapshot(today, &[earlier.clone(), later.clone()], from, last.get())?;
-    if before != after {
-        return Err("This change cannot keep the earlier transactions unchanged. Apply it to all occurrences instead.".into());
-    }
-    Ok(commit_split(db, i, Some(earlier), later))
+    Ok(())
+}
+
+/// The slot that takes the place of the original's slot `k`, shown on `date`, when the edit moved the
+/// schedule's start by less than a period. Looking for the first slot on or after `date` instead would
+/// drop the payment of a month whose date moved forward. The start may be the date's own new day (the
+/// phone's form) or the series' new first day (the desktop's), whichever it lies closer to.
+fn moved_first(original: &Payment, edited: &Payment, k: i32, date: i32) -> Option<(i32, i32)> {
+    let slot = |p: &Payment, n: i32| -> Option<i32> { p.slots().nth(n as usize).filter(in_calendar).map(|c| c.get()) };
+    let previous = if k > 0 { slot(original, k - 1)? } else { return Some((0, edited.start_date)) };
+    let start = edited.start_date;
+    let distance = |other: i32| Cal::diff_int(start.min(other), start.max(other));
+    if start > previous && start < date && distance(date) < distance(original.start_date) { return Some((0, start)); }
+    if edited.freq_type != original.freq_type || edited.frequency != original.frequency { return None; }
+    let moved = slot(edited, k)?;
+    (previous < moved && slot(original, k + 1).is_none_or(|next| moved < next)).then_some((k, moved))
+}
+
+/// A record of just the dated transactions of `p` for which `keep` holds: a single payment on the
+/// first one's date, with the others as added dates. `None` when there are none.
+fn dated_part(p: &Payment, keep: impl Fn(i32) -> bool) -> Option<Payment> {
+    let mut part = p.clone();
+    retain_dated(&mut part, keep);
+    part.opt.retain(|o| !o.deleted);
+    part.start_date = part.opt.iter().map(|o| o.date).min()?;
+    part.set_end_mode(END_MODE_N_PAYS);
+    part.n_pays = 1;
+    // These dates are fixed: they neither shift off a weekend nor follow today.
+    part.set_no_weekends(false);
+    part.set_early_pay(false);
+    part.set_tentative(false);
+    align_end_date(&mut part);
+    Some(part)
+}
+
+/// Whether an edit "from `date` onward", applied to the whole record, leaves every transaction shown
+/// before `date` as it is: its date, amount, name, category and whether it counts in the balance.
+fn earlier_unchanged(today: i32, original: &Payment, edited: &Payment, date: i32) -> Result<bool, String> {
+    let mut edited = edited.clone();
+    align_end_date(&mut edited);
+    let mut last = Cal::from_int(date);
+    last.add(Field::Day, -1);
+    let from = history_start(original)?;
+    if from > last.get() { return Ok(true); }
+    let before = schedule_snapshot(today, std::slice::from_ref(original), from, last.get())?;
+    if before.is_empty() { return Ok(true); }
+    let start = from.min(history_start(&edited)?);
+    Ok(original.disabled == edited.disabled && original.description == edited.description && original.category == edited.category
+        && before == schedule_snapshot(today, std::slice::from_ref(&edited), start, last.get())?)
 }
 
 /// Replace payment `i` by its earlier part (when split) and add the later part as a new record.
@@ -327,6 +434,8 @@ fn no_occurrences_from(date: i32) -> String {
 
 /// A payment's dates split at a date (analysis/04 §18 `splitPayment`).
 struct Cut {
+    /// The date the payment is split at, on which one of its transactions is shown.
+    date: i32,
     /// Options, flags, notes and highlighting dated on or after this belong to the later part.
     boundary: i32,
     /// Index and nominal date of the first regular occurrence shown on or after the split date.
@@ -338,7 +447,7 @@ fn cut(p: &Payment, date: i32) -> Cut {
     if p.is_tentative() {
         // Before the first pay period no period holds the date, so the whole payment continues from it,
         // as a regular payment does when its first occurrence lies after the date.
-        if date < p.start_date { return Cut { boundary: date, first: Some((0, p.start_date)) }; }
+        if date < p.start_date { return Cut { date, boundary: date, first: Some((0, p.start_date)) }; }
         // A tentative occurrence slides within its pay period, so the period holding the date splits.
         nominal_slots(p, |n, nominal| { if nominal <= date { first = Some((n, nominal)); true } else { false } });
         first = first.filter(|&(n, nominal)| {
@@ -346,11 +455,11 @@ fn cut(p: &Payment, date: i32) -> Cut {
             add_period(&mut end, calendar_field(p.freq_type), p.frequency, p.start_date, n + 1);
             date < end.get()
         });
-        Cut { boundary: first.map_or(date, |(_, nominal)| nominal), first }
+        Cut { date, boundary: first.map_or(date, |(_, nominal)| nominal), first }
     } else {
         // Weekend shifting is monotonic, so every earlier slot is shown before the date.
         nominal_slots(p, |n, nominal| { if actual_date(p, nominal) >= date { first = Some((n, nominal)); false } else { true } });
-        Cut { boundary: date, first }
+        Cut { date, boundary: date, first }
     }
 }
 
@@ -455,7 +564,8 @@ fn later_part(edited: &Payment, cut: &Cut, (k, _): (i32, i32), made: i32, loan_p
     let direction = if later.amount < 0.0 { -1.0 } else { 1.0 };
     let mut principal = later.loan_amount - direction * later.opt.iter().filter(|o| !o.deleted).map(|o| o.amount).sum::<f64>();
     for nominal in extras {
-        let date = if later.is_tentative() { nominal } else { actual_date(&later, nominal) };
+        // A flexible payment is wherever it was shown when it was split, not back at its period's start.
+        let date = if !later.is_tentative() { actual_date(&later, nominal) } else if nominal <= cut.date { nominal.max(cut.date) } else { nominal };
         // A deleted occurrence stays deleted and an existing dated amount stays.
         if later.option_by_date(date).is_some() { continue; }
         let mut value = if later.is_sticky() { later.amount_before_date(date) } else { later.amount };
@@ -490,9 +600,12 @@ fn regular_dates(p: &Payment, from: i32, until: i32) -> BTreeSet<i32> {
     if p.is_tentative() || until < from { return dates; }
     let mut schedule = p.clone();
     if schedule.end_mode() == END_MODE_LOAN_PAID { schedule.set_end_mode(END_MODE_INDEFINITE); }
+    let mut limit = Cal::from_int(until);
+    limit.add(Field::Day, 2);
+    let limit = limit.get();
     nominal_slots(&schedule, |_, nominal| {
         // Weekend shifting moves an occurrence by at most two days.
-        if nominal > until + 2 { return false; }
+        if nominal > limit { return false; }
         let date = actual_date(&schedule, nominal);
         if (from..=until).contains(&date) { dates.insert(date); }
         true
@@ -642,9 +755,26 @@ pub fn move_transaction(db: &mut BudgetDb, id: i32, from: i32, to: i32, amount: 
     validate_loan(&proposed)?;
     preserve_tentative_destination(&baseline, &mut proposed, from, to)?;
     validate_loan(&proposed)?;
+    simplify_moved(db.today, &mut proposed, from, to);
     db.replace_payment(i, proposed);
     db.calc_balances(None);
     Ok(true)
+}
+
+/// Drop the dated entries a move leaves behind where they change nothing: an occurrence back on its own
+/// scheduled day at its regular amount follows the payment again, and a day it only passed through needs
+/// no deletion marker.
+fn simplify_moved(today: i32, moved: &mut Payment, from: i32, to: i32) {
+    if moved.is_tentative() { return; }
+    let mut simple = moved.clone();
+    if !is_scheduled(&simple, from) { simple.opt.retain(|o| o.date != from); }
+    if is_scheduled(&simple, to) { simple.opt.retain(|o| o.date != to); }
+    if simple.opt.len() == moved.opt.len() { return; }
+    let mut horizon = Cal::from_int(from.max(to));
+    horizon.add(Field::Year, 9);
+    let horizon = if horizon.year() > YEAR_MAX { DATE_MAX } else { horizon.get() };
+    let same = |p: &Payment| history_start(moved).and_then(|start| schedule_snapshot(today, std::slice::from_ref(p), start.min(from).min(to), horizon));
+    if matches!((same(moved), same(&simple)), (Ok(a), Ok(b)) if a == b) { *moved = simple; }
 }
 
 /// Set an absolute closing-balance checkpoint, or remove just that checkpoint.
@@ -747,12 +877,28 @@ fn validate_loan(proposed: &Payment) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the schedule itself, without dated amounts, puts an occurrence on `date`. A flexible payment
+/// slides within its period, so any date of it counts.
+fn is_scheduled(p: &Payment, date: i32) -> bool {
+    if p.is_tentative() { return true; }
+    !regular_dates(p, date, date).is_empty()
+}
+
 pub fn delete(db: &mut BudgetDb, id: i32, date: Option<i32>) -> Result<(), String> {
     if let Some(date) = date { valid_date(date)?; }
     let i = db.get_by_id(id).ok_or("This payment no longer exists.")?;
     if let Some(date) = date {
         let mut proposed = db.payments[i].clone();
-        proposed.set_no_transaction(date);
+        if is_scheduled(&proposed, date) {
+            proposed.set_no_transaction(date);
+        } else {
+            // A moved or added transaction is gone when its amount is: a deletion marker on a day
+            // without a scheduled one would offer to restore nothing.
+            proposed.opt.retain(|o| o.date != date);
+            proposed.flag.retain(|f| f.date != date);
+            proposed.set_note(date, None);
+            proposed.set_hilighting(date, -1);
+        }
         validate_loan(&proposed)?;
         preserve_future_amount(db, i, date, &mut proposed)?;
         validate_loan(&proposed)?;
@@ -762,6 +908,43 @@ pub fn delete(db: &mut BudgetDb, id: i32, date: Option<i32>) -> Result<(), Strin
     }
     Ok(())
 }
+
+/// End a payment after its transaction on `date`: that one and every earlier one stay as they are, and
+/// nothing is scheduled later. The record is kept, so past months and reports do not change.
+pub fn end_payment(db: &mut BudgetDb, id: i32, date: i32) -> Result<(), String> {
+    valid_date(date)?;
+    let i = db.get_by_id(id).ok_or("This payment no longer exists.")?;
+    let original = db.payments[i].clone();
+    validate_future_payment(&original)?;
+    let mut next = Cal::from_int(date);
+    next.add(Field::Day, 1);
+    let next = next.get();
+    valid_date(next)?;
+    let mut cut = cut(&original, next);
+    let mut ended = match cut.first {
+        Some((k, _)) if k > 0 => {
+            // A tentative payment's period may hold both dates; the comparison below then refuses.
+            cut.boundary = next;
+            earlier_part(&original, &cut)
+        }
+        Some(_) => return Err(CANNOT_END.into()),
+        // The regular schedule is over: only transactions moved or added after the date remain.
+        None => { let mut ended = original.clone(); retain_dated(&mut ended, |d| d < next); ended }
+    };
+    align_end_date(&mut ended);
+    validate_future_payment(&ended)?;
+    let from = history_start(&original)?.min(date);
+    let mut horizon = Cal::from_int(next);
+    horizon.add(Field::Year, 9);
+    let horizon = if horizon.year() > YEAR_MAX { DATE_MAX } else { horizon.get() };
+    let before = schedule_snapshot(db.today, std::slice::from_ref(&original), from, horizon)?;
+    if before.range(next..).next().is_none() { return Err("This payment has no transactions after this date.".into()); }
+    let after = schedule_snapshot(db.today, std::slice::from_ref(&ended), from, horizon)?;
+    if before.range(..next).ne(after.range(..next)) || after.range(next..).next().is_some() { return Err(CANNOT_END.into()); }
+    db.replace_payment(i, ended);
+    Ok(())
+}
+const CANNOT_END: &str = "This payment cannot end here without changing its earlier transactions. Edit the whole payment and choose an end date instead.";
 
 /// Restore a deleted or moved-away occurrence: the original's `restore_transaction`
 /// (`pmt.clear(date)`, `db.update(pmt)`; analysis/05 §1.5 item 5).
@@ -779,7 +962,8 @@ pub fn restore(db: &mut BudgetDb, id: i32, date: i32) -> Result<(), String> {
     if deleted.is_empty() {
         return Err("There is no deleted transaction to restore on this date.".into());
     }
-    for d in deleted { proposed.clear(d); }
+    // The occurrence comes back as it was: its status stayed with the date.
+    proposed.opt.retain(|o| !deleted.contains(&o.date));
     validate_loan(&proposed)?;
     db.replace_payment(i, proposed);
     Ok(())

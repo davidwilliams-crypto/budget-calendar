@@ -21,6 +21,28 @@ fn ask(v: Value) -> Value {
     serde_json::from_str(&request_json(&v.to_string())).unwrap()
 }
 #[test]
+fn sharing_requires_a_complete_file_and_bounded_forecast_output() {
+    let file = "v,2\n:\n=,\n-10.0, A, 20260101, 1m, 5, 20261201, 48,  \n";
+    let import = |text: &str| ask(json!({"action":"import","text":text,"today":20261029,
+        "id":"fixture","name":"Fixture","timeZone":"America/Halifax"}));
+    let incomplete = import(file);
+    assert_eq!(incomplete["ok"], false);
+    assert!(incomplete["error"].as_str().unwrap().contains("end marker"));
+    let complete = import(&format!("{file}## END-OF-DATA; line_no=5 ##"));
+    assert_eq!(complete["ok"], true, "{complete}");
+
+    let mut snapshot = fixture();
+    let p = &mut snapshot.payments[0].payment;
+    p.freq_type = 'd';
+    p.description = "a".repeat(4096);
+    let result = ask(json!({"action":"forecast","snapshot":snapshot,"today":20261029,"from":20261001,"to":20331001}));
+    assert_eq!(result["ok"], false);
+    assert!(result["error"].as_str().unwrap().contains("shorter date range"));
+    let short = ask(json!({"action":"forecast","snapshot":snapshot,"today":20261029,"from":20261001,"to":20261031}));
+    assert_eq!(short["ok"], true);
+}
+
+#[test]
 fn snapshot_roundtrip_retains_all_persisted_fields_and_stable_ids() {
     let snap = fixture();
     let db = snapshot_to_db(&snap, 20261029, 20261001, 12).unwrap();
@@ -346,4 +368,21 @@ fn passcode_wrap_enforces_policy_and_fresh_full_length_entropy() {
         "passcode":"copper river lantern","budgetId":"0f9e5e52",
         "entropy":{"salt":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"nonce":[0,0,0,0,0,0,0,0,0,0,0,0]}}));
     assert_eq!(bad_key["ok"], json!(false));
+}
+
+#[test]
+fn an_edit_that_would_make_the_household_unopenable_is_refused() {
+    let empty = snapshot_from_db(&BudgetDb::new_with_today(&Cal::from_int(20261001), 12, false, 20261029), "fixture", "Test", "America/Halifax", None).unwrap();
+    let add = |snapshot: &Snapshot, start: i32| {
+        let mut p = Payment::new(start);
+        p.description = "Rent".into();
+        p.amount = -10.;
+        apply_command(snapshot, 20261029, &json!({"type":"put_payment","payment":p}), &format!("add-{start}"))
+    };
+    let error = add(&empty, 10260101).unwrap_err();
+    assert!(error.contains("Check the year"), "{error}");
+    // Old but real dates stay possible, and what is accepted still opens decades from now.
+    let old = add(&empty, 19260101).unwrap();
+    assert!(snapshot_to_db(&old, 20561029, 20561029, 12).is_ok());
+    assert!(add(&old, 20261101).is_ok());
 }

@@ -279,11 +279,9 @@ pub fn calc_statistics_exact(db: &mut BudgetDb, start: &Cal, end: &Cal, full: bo
 mod tests {
     use super::*;
     use crate::bgt;
-    use std::path::Path;
 
     fn sample() -> BudgetDb {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../reference/sample.bgt");
-        let text = bgt::latin1_decode(&std::fs::read(p).unwrap());
+        let text = crate::fixtures::sample_text();
         let l = bgt::load_str(&text, 20211201, None).unwrap_or_else(|l| panic!("{}", l.log));
         BudgetDb::from_loaded(l, &Cal::from_int(20211201), 12, false)
     }

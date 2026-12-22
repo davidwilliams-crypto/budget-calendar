@@ -6,13 +6,15 @@ Archives target/release/budget-gui.exe into local-releases/vVERSION with its bui
 a source ZIP of the release inputs, and release.json (build identity, SHA256 checksums, and the git
 commit with whether the work tree was clean). Relative paths in -ExecutablePath, -OutputDirectory and
 -BuildManifestPath are resolved against the repository root, not the current directory.
-When the repository is a git work tree, uncommitted changes to release inputs are refused.
+When the repository is a git work tree, uncommitted changes to release inputs are refused,
+and so is a branch that lacks commits already on the last fetched origin/master.
 .PARAMETER ExecutablePath
 Built executable to archive. Default: target/release/budget-gui.exe under the repository root.
 .PARAMETER OutputDirectory
 Folder that receives vVERSION. Default: local-releases under the repository root.
 .PARAMETER BuildManifestPath
-Build input manifest that matches the executable. Default: the single matching manifest under target/release/build.
+Build input manifest that matches the executable. The default checks both budget-gui-HASH/out
+and budget-gui/HASH/out under target/release/build. All matches must be identical.
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/archive-release.ps1
 #>
@@ -131,7 +133,7 @@ function Get-SourceFiles {
         @{ Directory = 'budget-mobile/tests'; Extensions = @('.mjs') },
         @{ Directory = 'vendor/webbrowser/src'; Extensions = @('.rs') },
         @{ Directory = 'scripts'; Extensions = @('.ps1') },
-        @{ Directory = 'installer'; Extensions = @('.nsi', '.ps1') }
+        @{ Directory = 'installer'; Extensions = @('.nsi', '.ps1', '.bmp') }
     )) {
         $directory = Assert-InRepository (Join-Path $repository $rule.Directory)
         Assert-NoReparsePoint $directory
@@ -243,6 +245,27 @@ function Get-SourceControlState($AllowedSources) {
             '. Only committed sources can be archived, because the source ZIP and build identity must match a commit. ' +
             'Commit these files, rebuild, then archive again.')
     }
+    # git status omits ignored files and quotes unusual names, so exit codes decide as well: every input must be
+    # tracked and identical to HEAD. Otherwise an ignored file (such as scripts/.env.local.ps1) would enter source.zip.
+    $inputPaths = @($AllowedSources.Keys)
+    $tracked = Invoke-Git (@('--literal-pathspecs', 'ls-files', '--error-unmatch', '--') + $inputPaths)
+    $unchanged = Invoke-Git (@('--literal-pathspecs', 'diff', '--quiet', 'HEAD', '--') + $inputPaths)
+    if ($tracked.ExitCode -ne 0 -or $unchanged.ExitCode -ne 0) {
+        throw ('Refusing to archive: release inputs have uncommitted changes, including ignored, untracked or ' +
+            'unusually named files that git status does not list. Only committed sources can be archived, because the ' +
+            'source ZIP and build identity must match a commit. Commit or remove these files, rebuild, then archive again.')
+    }
+    # A branch cut before published work drops those fixes without any sign: 0.13.0 was built without
+    # 0.11.3 to 0.11.6. The last fetched origin/master must be part of what is released.
+    $published = Invoke-Git @('rev-parse', '--verify', '--quiet', 'refs/remotes/origin/master')
+    if ($published.ExitCode -eq 0) {
+        $contained = Invoke-Git @('merge-base', '--is-ancestor', 'refs/remotes/origin/master', 'HEAD')
+        if ($contained.ExitCode -ne 0) {
+            $missing = Invoke-Git @('rev-list', '--count', 'HEAD..refs/remotes/origin/master')
+            throw ("Refusing to archive: this branch does not contain $($missing.Output) commit(s) already on origin/master, " +
+                'so the release would drop published fixes. Merge origin/master, test, rebuild, then archive again.')
+        }
+    }
     return @{ Commit = [string]$head.Output[0]; Clean = ($changed.Count -eq 0) }
 }
 
@@ -253,8 +276,20 @@ function Get-BuildInputs($Metadata, $AllowedSources) {
         Assert-NoReparsePoint $buildDirectory
         $candidates = @()
         if (Test-Path -LiteralPath $buildDirectory -PathType Container) {
-            foreach ($directory in Get-ChildItem -LiteralPath $buildDirectory -Directory -Filter 'budget-gui-*') {
-                $candidate = Join-Path $directory.FullName ('out/build-inputs-' + $Metadata.build_id + '.json')
+            # Cargo may group output directories by package. Check both layouts, even
+            # if a previous toolchain left a manifest with the same ID in the first.
+            $directories = @(Get-ChildItem -LiteralPath $buildDirectory -Directory -Filter 'budget-gui-*')
+            $packageDirectory = Join-Path $buildDirectory 'budget-gui'
+            Assert-NoReparsePoint $packageDirectory
+            if (Test-Path -LiteralPath $packageDirectory -PathType Container) {
+                $directories += @(Get-ChildItem -LiteralPath $packageDirectory -Directory |
+                    Where-Object { $_.Name -cmatch '^[a-f0-9]{16}$' })
+            }
+            foreach ($directory in $directories) {
+                Assert-NoReparsePoint $directory.FullName
+                $outDirectory = Join-Path $directory.FullName 'out'
+                Assert-NoReparsePoint $outDirectory
+                $candidate = Join-Path $outDirectory ('build-inputs-' + $Metadata.build_id + '.json')
                 if (Test-Path -LiteralPath $candidate -PathType Leaf) {
                     $candidates += Require-File $candidate 'build input manifest'
                 }

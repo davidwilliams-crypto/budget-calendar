@@ -138,3 +138,22 @@ test('native/raw WASM parity: forecast totals leave out disabled payments and ba
   assert.deepEqual(totals(20261106,20261204),{moneyIn:0,moneyOut:0});
   assert.deepEqual(totals(20261101,20261231),{moneyIn:1000,moneyOut:200.6});
 });
+test('native/raw WASM parity: a request that is not UTF-8 is answered, and later requests still are',()=>{
+  const bad=Buffer.from([0xff,0xfe]),good={action:'new',id:'utf8-check',name:'Generated fixture',timeZone:'America/Halifax',today};
+  const p=spawnSync(executable,[],{input:Buffer.concat([bad,Buffer.from('\n'+JSON.stringify(good)+'\n')]),windowsHide:true});
+  assert.equal(p.status,0,p.error?.message||String(p.stderr));
+  const answers=p.stdout.toString('utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  const ptr=engine.alloc(bad.length);new Uint8Array(engine.memory.buffer,ptr,bad.length).set(bad);engine.request(ptr,bad.length);engine.dealloc(ptr,bad.length);
+  const raw=JSON.parse(new TextDecoder().decode(new Uint8Array(engine.memory.buffer,engine.result_ptr(),engine.result_len())));
+  assert.deepEqual(answers,[raw,portable(good)]);
+});
+test('native/raw WASM parity: unrounded amounts survive the engine exactly',()=>{
+  // JavaScript reads and writes doubles exactly; the engine's JSON parser must as well, or shared
+  // snapshots change by a last binary digit on every pass through the phone engine.
+  const awkward=[-107354.81379999999,0.30000000000000004,1234.5678901234567];
+  let snapshot=start();
+  for(const [i,amount] of awkward.entries()) snapshot=apply(snapshot,{type:'put_payment',payment:{description:`Odd ${i}`,amount,start_date:20261105,end_date:20261105,flags:16,freq_type:'m'}},`odd-${i}`);
+  const kept=snapshot.payments.map(p=>p.payment.amount).sort((a,b)=>a-b);
+  assert.deepEqual(kept,[...awkward].sort((a,b)=>a-b));
+  const again=same({action:'validate',snapshot});assert.equal(again.ok,true,again.error);
+});

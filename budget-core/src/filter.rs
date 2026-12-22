@@ -227,6 +227,12 @@ impl Filter {
                     }
                 }
             }
+            // `desc:=rent` and `cat:=auto` match the whole text, as the filters the app writes for one
+            // payment or category need; `cat:=` alone means no category.
+            if let (Name::Cat | Name::Desc, Some(whole)) = (e.name, e.exp.strip_prefix('=')) {
+                boolean = true;
+                matched = hay.unwrap_or("").trim() == whole.trim();
+            }
             if !boolean {
                 if let Some(h) = hay {
                     matched = h.contains(&e.exp);
@@ -329,6 +335,23 @@ mod tests {
         assert!(!Filter::new("st.john x", TODAY).unwrap().is_match(&q, -1.0, 0));
         assert!(Filter::new("~", TODAY).is_err());
         assert!(Filter::new("-  cat:x", TODAY).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_equals_sign_after_a_field_matches_the_whole_text() {
+        let matches = |text: &str, desc: &str, cat: Option<&str>| {
+            let mut q = p();
+            q.description = desc.into();
+            q.category = cat.map(str::to_string);
+            Filter::new(text, TODAY).unwrap().is_match(&q, -5.0, 20261105)
+        };
+        assert!(matches("cat:=auto", "Fuel", Some("Auto")) && !matches("cat:=auto", "Policy", Some("Auto insurance")));
+        assert!(matches("cat:auto", "Policy", Some("Auto insurance")), "a typed search still finds part of a name");
+        assert!(matches("desc:=parent\\ rent", "Parent rent", None) && !matches("desc:=rent", "Parent rent", None));
+        assert!(matches("desc:=rent cat:=", "Rent", None) && matches("desc:=rent cat:=", "Rent", Some("")) && !matches("desc:=rent cat:=", "Rent", Some("Housing")));
+        assert!(!matches("~cat:=auto", "Fuel", Some("Auto")) && matches("~cat:=auto", "Policy", Some("Auto insurance")));
+        // A number is a name here, not an amount.
+        assert!(!matches("desc:=-5", "Rent", None));
     }
 
     /// The matcher before haystacks: formats and lower-cases everything on every call.

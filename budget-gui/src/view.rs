@@ -42,7 +42,7 @@ pub fn share_cell(p: Option<f64>, signed: bool) -> String {
 /// formatter would not print as zero (`format_frac0` rounds `|v|` itself; `format_frac2` rounds at
 /// two decimals, and no double below 0.005 has a `*100` product that rounds up to a half).
 pub fn is_negative(v: f64, decimals: bool) -> bool {
-    if !(v < 0.0) { return false; }  // NaN formats without a sign, like the formatters
+    if v >= 0.0 || v.is_nan() { return false; }  // NaN formats without a sign, like the formatters
     let scale = if decimals { 100.0 } else { 1.0 };
     (v.abs() * scale).round() != 0.0
 }
@@ -179,8 +179,11 @@ pub struct MonthView {
     pub quick: QuickStats,
     pub brief: Vec<BriefRow>,
     pub shown: usize,
-    /// The sum of the `shown` transactions: what a search for "gas" spent this month.
+    /// The sum of the `shown` transactions that count in the balance: what a search for "gas" spent
+    /// this month. Disabled payments are listed but, as everywhere else, not added up.
     pub shown_sum: f64,
+    /// Without a match in this month, the nearest later (or else earlier) month that has one.
+    pub elsewhere: Option<i32>,
     pub total: usize,
     pub below_min: bool,
     /// Brief-summary shares are of total expenses (the month has no income), not of income.
@@ -190,40 +193,74 @@ pub struct MonthView {
     pub filtered: bool,
 }
 
-/// Phosphor glyph for a payment, from its icon file name, then description/category keywords.
+/// Phosphor glyph for a payment, from its icon file name, then description/category keywords. A keyword
+/// matches the start of a word ("groceries"), or with `=` a whole word or its plural: "care" is no car,
+/// "Vegas" no gas and "carpet" no pet.
 fn icon_for(image: Option<&str>, desc: &str, cat: Option<&str>) -> &'static str {
-    let hay = format!("{} {} {}", image.unwrap_or(""), desc, cat.unwrap_or("")).to_ascii_lowercase();
+    let hay = format!("{} {} {}", image.unwrap_or(""), desc, cat.unwrap_or("")).to_lowercase();
+    let words: Vec<&str> = hay.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
     const MAP: &[(&str, &str)] = &[
         ("house", ph::HOUSE), ("rent", ph::HOUSE), ("mortgage", ph::HOUSE), ("home", ph::HOUSE),
-        ("car", ph::CAR), ("auto", ph::CAR), ("gas", ph::GAS_PUMP), ("fuel", ph::GAS_PUMP),
+        ("pct", ph::CREDIT_CARD), ("visa", ph::CREDIT_CARD), ("mastercard", ph::CREDIT_CARD), ("=card", ph::CREDIT_CARD), ("credit", ph::CREDIT_CARD),
+        ("=car", ph::CAR), ("=auto", ph::CAR), ("automobile", ph::CAR), ("=gas", ph::GAS_PUMP), ("gasoline", ph::GAS_PUMP), ("petrol", ph::GAS_PUMP), ("fuel", ph::GAS_PUMP),
         ("apple", ph::BASKET), ("grocer", ph::BASKET), ("food", ph::FORK_KNIFE), ("restaurant", ph::FORK_KNIFE),
-        ("dollar", ph::CURRENCY_DOLLAR), ("salary", ph::CURRENCY_DOLLAR), ("pay", ph::CURRENCY_DOLLAR), ("income", ph::CURRENCY_DOLLAR),
+        ("dollar", ph::CURRENCY_DOLLAR), ("salary", ph::CURRENCY_DOLLAR), ("=pay", ph::CURRENCY_DOLLAR), ("paycheck", ph::CURRENCY_DOLLAR), ("paycheque", ph::CURRENCY_DOLLAR),
+        ("payday", ph::CURRENCY_DOLLAR), ("payroll", ph::CURRENCY_DOLLAR), ("wage", ph::CURRENCY_DOLLAR), ("income", ph::CURRENCY_DOLLAR),
         ("pig", ph::PIGGY_BANK), ("saving", ph::PIGGY_BANK), ("bank", ph::BANK),
-        ("tv", ph::TELEVISION), ("cable", ph::TELEVISION), ("power", ph::LIGHTNING), ("hydro", ph::LIGHTNING), ("electric", ph::LIGHTNING),
-        ("mobile", ph::DEVICE_MOBILE), ("phone", ph::PHONE), ("internet", ph::WIFI_HIGH), ("wifi", ph::WIFI_HIGH),
-        ("pct", ph::CREDIT_CARD), ("visa", ph::CREDIT_CARD), ("card", ph::CREDIT_CARD), ("credit", ph::CREDIT_CARD), ("loan", ph::BANK),
-        ("paper", ph::FILE_TEXT), ("insur", ph::FILE_TEXT), ("tax", ph::FILE_TEXT), ("water", ph::DROP),
+        ("=tv", ph::TELEVISION), ("cable", ph::TELEVISION), ("power", ph::LIGHTNING), ("hydro", ph::LIGHTNING), ("electric", ph::LIGHTNING),
+        ("mobile", ph::DEVICE_MOBILE), ("phone", ph::PHONE), ("internet", ph::WIFI_HIGH), ("wifi", ph::WIFI_HIGH), ("loan", ph::BANK),
+        ("paper", ph::FILE_TEXT), ("insur", ph::FILE_TEXT), ("=tax", ph::FILE_TEXT), ("=taxes", ph::FILE_TEXT), ("water", ph::DROP),
         ("medic", ph::FIRST_AID), ("health", ph::FIRST_AID), ("gift", ph::GIFT), ("school", ph::GRADUATION_CAP),
         ("travel", ph::AIRPLANE), ("flight", ph::AIRPLANE), ("coffee", ph::COFFEE), ("music", ph::MUSIC_NOTE),
-        ("game", ph::GAME_CONTROLLER), ("pet", ph::PAW_PRINT), ("cloth", ph::T_SHIRT), ("book", ph::BOOK),
-        ("bus", ph::BUS), ("train", ph::TRAIN), ("shop", ph::SHOPPING_CART), ("util", ph::LIGHTNING),
+        ("game", ph::GAME_CONTROLLER), ("=pet", ph::PAW_PRINT), ("cloth", ph::T_SHIRT), ("=book", ph::BOOK),
+        ("=bus", ph::BUS), ("=train", ph::TRAIN), ("shop", ph::SHOPPING_CART), ("util", ph::LIGHTNING),
     ];
-    MAP.iter().find(|(k, _)| hay.contains(k)).map_or(ph::RECEIPT, |(_, g)| g)
+    let has = |key: &str| match key.strip_prefix('=') {
+        Some(whole) => words.iter().any(|w| *w == whole || w.strip_suffix('s') == Some(whole)),
+        None => words.iter().any(|w| w.starts_with(key)),
+    };
+    MAP.iter().find(|(k, _)| has(k)).map_or(ph::RECEIPT, |(_, g)| g)
 }
 
-/// Filter expression that isolates one payment / category (spaces escaped as the filter language requires).
+/// The search that finds exactly the payments called `description`, not every name containing it.
+fn payment_filter(description: &str) -> String { format!("desc:={}", esc(description.trim())) }
+fn category_filter(category: &str) -> String { format!("cat:={}", esc(category.trim())) }
+/// Spaces inside a search term are escaped, as the filter language requires.
 fn esc(s: &str) -> String { s.replace(' ', "\\ ") }
 
-/// The nominal date of the slot after payment `p`'s last one (slot number `n_pays`), as its
-/// recurrence would continue; `None` past the last representable date.
-fn next_slot(p: &Payment) -> Option<i32> {
+/// How the search is shown to people: the exact searches this app writes read as a name.
+pub fn readable_filter(search: &str) -> String {
+    let name = |text: &str| text.replace("\\ ", " ");
+    let search = search.trim();
+    if let Some(category) = search.strip_prefix("cat:=").filter(|c| !c.is_empty() && !c.replace("\\ ", "").contains(' ')) { return format!("category {}", name(category)); }
+    let payment = search.strip_prefix("desc:=").map(|d| d.strip_suffix(" cat:=").unwrap_or(d));
+    match payment.filter(|d| !d.is_empty() && !d.replace("\\ ", "").contains(' ')) { Some(d) => format!("payment {}", name(d)), None => search.to_string() }
+}
+
+/// The nominal date of payment `p`'s slot `n` (0 is the start); `None` past the last representable date.
+fn slot_date(p: &Payment, n: i32) -> Option<i32> {
     let field = calendar_field(p.freq_type);
     let mut c = Cal::from_int(p.start_date);
-    for n in 1..=p.n_pays.max(1) {
+    for n in 1..=n {
         add_period(&mut c, field, p.frequency, p.start_date, n);
         if c.get() > 99_991_231 { return None; }
     }
     Some(c.get())
+}
+
+/// The nominal date of the slot after payment `p`'s last one (slot number `n_pays`), as its
+/// recurrence would continue.
+fn next_slot(p: &Payment) -> Option<i32> { slot_date(p, p.n_pays.max(1)) }
+
+/// When payment `p` stops: its end date, or the date of its last counted or loan payment, or a
+/// transaction moved or added after that. `None` while it has no end.
+pub fn ends_on(p: &Payment) -> Option<i32> {
+    let regular = match p.end_mode() {
+        END_MODE_INDEFINITE => return None,
+        budget_core::END_MODE_DATE => p.end_date,
+        _ => slot_date(p, p.n_pays.max(1) - 1)?,
+    };
+    Some(p.opt.iter().filter(|o| !o.deleted).map(|o| o.date).fold(regular, i32::max))
 }
 
 /// Whether payment `pi` goes on as another record, as after "This and all future occurrences":
@@ -263,6 +300,9 @@ pub fn month(db: &mut BudgetDb, cfg: &BudgetConfig, cur: &Cal, today: i32, key: 
     let total_cells = lead + n_days;
     let trail = (7 - total_cells % 7) % 7;
     let mut total = 0;
+    // Every transaction counts where it went, as on the phone. The summary below nets each category, so a
+    // refund there lowers spending instead of adding to income.
+    let (mut money_in, mut money_out) = (0.0, 0.0);
     let (mut cells, mut sources) = (Vec::new(), Vec::new());
     for i in 0..(total_cells + trail) {
         let mut cal = *cur;
@@ -284,6 +324,7 @@ pub fn month(db: &mut BudgetDb, cfg: &BudgetConfig, cur: &Cal, today: i32, key: 
                 for (pi, amount, balance, suffix) in trans {
                     let p = &db.payments[pi];
                     total += 1;
+                    if !p.disabled { if amount > 0.0 { money_in += amount } else { money_out += amount } }
                     let flag = p.get_flag(date);
                     let hi = p.get_hilighting(date);
                     let hi = if hi == -1 { p.default_hilighting() } else { hi };
@@ -304,7 +345,7 @@ pub fn month(db: &mut BudgetDb, cfg: &BudgetConfig, cur: &Cal, today: i32, key: 
                         // 05 §1.6: the highlight applies to disabled payments too; only the text is muted.
                         hilite: (hi != -1).then(|| rgb(hi as u32)),
                         disabled: p.disabled,
-                        filter: format!("desc:{}", esc(p.short_description())),
+                        filter: payment_filter(&p.description),
                         tip: Tip { description: p.description.clone(), category: p.category.clone(), amount, planned: p.amount, balance_after: balance, note, suffix },
                         valid_days,
                     }));
@@ -324,7 +365,7 @@ pub fn month(db: &mut BudgetDb, cfg: &BudgetConfig, cur: &Cal, today: i32, key: 
     let opening = db.get_day(cur).map_or(0.0, |d| d.opening_balance);
     let closing = db.get_day(&last).map_or(0.0, |d| d.closing_balance);
     let avg = if closings.is_empty() { 0.0 } else { closings.iter().sum::<f64>() / closings.len() as f64 };
-    let quick = QuickStats { opening, closing, min, max, avg, income: st.total_income, expenses: st.total_expense, corrections: st.corrections, starting_balance: st.starting_balance };
+    let quick = QuickStats { opening, closing, min, max, avg, income: money_in, expenses: money_out, corrections: st.corrections, starting_balance: st.starting_balance };
     let (brief, shares_of_expenses) = brief(&st);
     Month { key, cells, sources, quick, brief, shares_of_expenses, total, below_min: min + 0.05 < cfg.min_balance_4_max_saving && min != max }
 }
@@ -334,8 +375,8 @@ pub fn month(db: &mut BudgetDb, cfg: &BudgetConfig, cur: &Cal, today: i32, key: 
 pub fn view(month: &Month, db: &mut BudgetDb, cur: &Cal, filter: Option<&Filter>, search: &str) -> MonthView {
     let key = ViewKey { month: month.key.clone(), search: search.to_string() };
     let Some(f) = filter else {
-        let shown_sum = month.cells.iter().flat_map(|cell| &cell.rows).map(|row| row.value).sum();
-        return MonthView { key, cells: month.cells.clone(), quick: month.quick.clone(), brief: month.brief.clone(), shown: month.total, shown_sum,
+        let shown_sum = month.cells.iter().flat_map(|cell| &cell.rows).filter(|row| !row.disabled).map(|row| row.value).sum();
+        return MonthView { key, cells: month.cells.clone(), quick: month.quick.clone(), brief: month.brief.clone(), shown: month.total, shown_sum, elsewhere: None,
             total: month.total, below_min: month.below_min, shares_of_expenses: month.shares_of_expenses, filtered: false };
     };
     let (mut shown, mut shown_sum) = (0, 0.0);
@@ -344,18 +385,42 @@ pub fn view(month: &Month, db: &mut BudgetDb, cur: &Cal, filter: Option<&Filter>
             .filter(|(row, &pi)| f.is_match(&db.payments[pi], row.value, row.date))
             .map(|(row, _)| row.clone()).collect();
         shown += rows.len();
-        shown_sum += rows.iter().map(|row| row.value).sum::<f64>();
+        shown_sum += rows.iter().filter(|row| !row.disabled).map(|row| row.value).sum::<f64>();
         CellData { day: cell.day, date: cell.date, in_month: cell.in_month, is_today: cell.is_today, weekend: cell.weekend, rows,
             balance: cell.balance.clone(), note: cell.note.clone(), restorable: cell.restorable.clone() }
     }).collect();
+    let elsewhere = if shown == 0 && !f.is_empty() { month_with_match(db, cur, f) } else { None };
     let st = stats::calc_statistics(db, cur, 1, false, Some(f));
     let (brief, shares_of_expenses) = brief(&st);
-    MonthView { key, cells, quick: month.quick.clone(), brief, shown, shown_sum, total: month.total, below_min: month.below_min, shares_of_expenses, filtered: true }
+    MonthView { key, cells, quick: month.quick.clone(), brief, shown, shown_sum, elsewhere, total: month.total, below_min: month.below_min, shares_of_expenses, filtered: true }
 }
+
+/// The first day of the nearest later month with a transaction `f` matches, or else of the nearest
+/// earlier one, within the calendar's loaded dates.
+fn month_with_match(db: &mut BudgetDb, cur: &Cal, f: &Filter) -> Option<i32> {
+    let mut matching = |date: &Cal| -> Option<bool> {
+        let day: Vec<(usize, f64)> = db.get_day(date)?.transactions.iter().map(|t| (t.pmt, t.amount)).collect();
+        Some(day.iter().any(|&(pi, amount)| f.is_match(&db.payments[pi], amount, date.get())))
+    };
+    for (first, step) in [(cur.max_day(), 1), (-1, -1)] {
+        let mut date = *cur;
+        date.add(Field::Day, first);
+        while let Some(found) = matching(&date) {
+            if found { date.set_day_one(); return Some(date.get()); }
+            date.add(Field::Day, step);
+        }
+    }
+    None
+}
+
+/// Category lines the brief summary shows before it folds small ones into "Other…": about what fits
+/// beside the calendar in a 1280 x 800 window.
+const BRIEF_ROWS: usize = 12;
 
 /// The brief summary of `st` and whether its shares are of expenses (the month has no income).
 fn brief(st: &stats::Stats) -> (Vec<BriefRow>, bool) {
-    // brief summary: rows >= 5% of the base, the rest as "Other…"; income first, then disposable income.
+    // Brief summary: every category while there is room for them. In a budget with more, the ones under
+    // 5% of the base are folded into "Other…", smallest first. Income first, then disposable income.
     // 05 §13: shares are of total income, or of total expenses when there is no income, else `?`.
     let base = if st.total_income != 0.0 { st.total_income } else { st.total_expense };
     let pct = |a: f64| (base != 0.0).then(|| a / base * 100.0);
@@ -363,12 +428,19 @@ fn brief(st: &stats::Stats) -> (Vec<BriefRow>, bool) {
     let mut brief = vec![BriefRow { desc: "Total income".into(), amount: st.total_income, pct: pct(st.total_income),
         diff: (snap_to_cent(income_diff).abs() >= 5.0).then_some(income_diff), total: true, filter: ">0".into(), outside: false }];
     let mut other = 0.0;
-    for r in st.income.iter().chain(st.expense.iter()).filter(|r| !r.is_sub) {
-        // A row of exactly 5.00% (to the cent) stays: 75.02 against 1500.40 compares as 75.02 >= 75.02000000000001
-        // in floating point, so the test is on 20 x the row against the base, in whole cents.
-        if snap_to_cent(r.amount.abs() * 20.0 - base.abs()) >= 0.0 {
+    let rows: Vec<&stats::Row> = st.income.iter().chain(st.expense.iter()).filter(|r| !r.is_sub).collect();
+    // A row of exactly 5.00% (to the cent) is not small: 75.02 against 1500.40 compares as 75.02 >= 75.02000000000001
+    // in floating point, so the test is on 20 x the row against the base, in whole cents.
+    let mut small: Vec<usize> = (0..rows.len()).filter(|&i| snap_to_cent(rows[i].amount.abs() * 20.0 - base.abs()) < 0.0).collect();
+    small.sort_by(|&a, &b| rows[b].amount.abs().total_cmp(&rows[a].amount.abs()));
+    // "Other…" takes a line itself, so it always stands for at least two categories.
+    let room = if rows.len() <= BRIEF_ROWS { small.len() } else { (BRIEF_ROWS - 1).saturating_sub(rows.len() - small.len()) };
+    let folded = &small[room.min(small.len())..];
+    let folded = if folded.len() == 1 { &[][..] } else { folded };
+    for (i, r) in rows.iter().enumerate() {
+        if !folded.contains(&i) {
             let diff = r.amount - r.planned_amount;
-            let filter = if r.pmt.is_some() { format!("desc:{}", esc(r.key.trim())) } else { format!("cat:{}", esc(&r.key)) };
+            let filter = if r.pmt.is_some() { format!("{} cat:=", payment_filter(&r.key)) } else { category_filter(&r.key) };
             brief.push(BriefRow { desc: r.key.trim().to_string(), amount: r.amount, pct: pct(r.amount), diff: (snap_to_cent(diff).abs() >= 5.0).then_some(diff), total: false, filter, outside: false });
         } else {
             other += r.amount;
@@ -433,6 +505,28 @@ mod build_tests {
     }
 
     #[test]
+    fn every_category_is_named_until_the_summary_runs_out_of_room() {
+        // Seven bills under 5% each used to vanish into one "Other…" line, with most of the panel empty.
+        let mut payments = vec![payment(20261001, "Salary", 10000.0), payment(20261002, "Rent", -2000.0)];
+        payments.extend((1..=7).map(|n| payment(20261002 + n, &format!("Bill {n}"), -10.0 * n as f64)));
+        let names = |payments: &[Payment]| {
+            let (mut db, cur) = db_with(payments.to_vec());
+            month(&mut db, &cur, None).brief.iter().map(|r| r.desc.clone()).collect::<Vec<_>>()
+        };
+        let few = names(&payments);
+        assert!((1..=7).all(|n| few.contains(&format!("Bill {n}"))) && !few.contains(&"Other…".into()), "{few:?}");
+        // With more categories than lines, the largest keep their names and the rest share one line.
+        payments.extend((8..=20).map(|n| payment(20261002 + n, &format!("Bill {n}"), -10.0 * n as f64)));
+        let many = names(&payments);
+        assert_eq!(many.iter().filter(|d| d.starts_with("Bill") || ["Salary", "Rent", "Other…"].contains(&d.as_str())).count(), BRIEF_ROWS, "{many:?}");
+        assert!(many.contains(&"Bill 20".into()) && !many.contains(&"Bill 1".into()) && many.contains(&"Other…".into()), "{many:?}");
+        let (mut db, cur) = db_with(payments);
+        let view = month(&mut db, &cur, None);
+        let listed: f64 = view.brief.iter().filter(|r| !r.total).map(|r| r.amount).sum();
+        assert!((listed - view.brief.last().unwrap().amount).abs() < 0.005, "the lines add up to disposable income");
+    }
+
+    #[test]
     fn small_rows_that_cancel_to_the_cent_make_no_other_row() {
         // 0.38 + 9.56 - 9.94 is 1.8e-15, not 0: no "Other…  0  0%" row, and a disposable income of exactly 0.
         let (mut db, cur) = db_with(vec![payment(20261001, "Salary", 5000.0), payment(20261005, "Interest", 0.38),
@@ -478,6 +572,82 @@ mod build_tests {
         let rent = Filter::new("rent", 20261027).unwrap();
         assert_eq!(view(&base, &mut db, &cur, Some(&rent), "rent").shown, 1);
         assert_eq!(view(&base, &mut db, &cur, None, "").shown, 4);
+    }
+
+    /// Every summary line, clicked, shows exactly the transactions it adds up.
+    #[test]
+    fn a_summary_line_and_a_payment_filter_find_exactly_what_they_name() {
+        let in_category = |date, desc: &str, amount, category: &str| { let mut p = payment(date, desc, amount); p.category = Some(category.into()); p };
+        let mut paused = in_category(20261009, "Old fuel card", -999.0, "Auto");
+        paused.disabled = true;
+        let (mut db, cur) = db_with(vec![payment(20261001, "Salary", 5000.0), in_category(20261002, "Fuel", -60.0, "Auto"),
+            in_category(20261003, "Policy", -90.0, "Auto insurance"), payment(20261004, "Rent", -900.0), payment(20261005, "Rent deposit", -300.0),
+            in_category(20261006, "Rent ", -20.0, "Storage"), payment(20261007, "Gym;north branch", -40.0), paused]);
+        let base = super::month(&mut db, &BudgetConfig::default(), &cur, 20261027, MonthKey::default());
+        let all = view(&base, &mut db, &cur, None, "");
+        assert_eq!(all.shown_sum, 5000.0 - 60.0 - 90.0 - 900.0 - 300.0 - 20.0 - 40.0, "a disabled payment is listed but not added up");
+        let mut lines = 0;
+        for row in all.brief.iter().filter(|r| r.filter.starts_with("desc:") || r.filter.starts_with("cat:")) {
+            let f = Filter::new(&row.filter, 20261027).unwrap();
+            let narrowed = view(&base, &mut db, &cur, Some(&f), &row.filter);
+            assert!((narrowed.shown_sum - row.amount).abs() < 0.005 && narrowed.shown > 0, "{} ({}): {} shown for {}", row.desc, row.filter, narrowed.shown_sum, row.amount);
+            lines += 1;
+        }
+        assert_eq!(lines, 7, "{:?}", all.brief.iter().map(|r| &r.filter).collect::<Vec<_>>());
+        for (date, name) in [(20261004, "payment Rent"), (20261007, "payment Gym;north branch")] {
+            let row = cell(&all, date).rows[0].clone();
+            let f = Filter::new(&row.filter, 20261027).unwrap();
+            let found = view(&base, &mut db, &cur, Some(&f), &row.filter);
+            assert!(found.cells.iter().flat_map(|c| &c.rows).all(|r| r.tip.description.trim() == row.tip.description), "{}", row.filter);
+            assert_eq!(readable_filter(&row.filter), name);
+        }
+    }
+
+    #[test]
+    fn the_app_written_searches_read_as_names_and_typed_ones_stay_as_typed() {
+        for (search, shown) in [("desc:=Parent\\ rent cat:=", "payment Parent rent"), ("cat:=Auto", "category Auto"), ("cat:auto", "cat:auto"),
+            ("cat:=auto >0", "cat:=auto >0"), ("desc:=rent cat:=home", "desc:=rent cat:=home"), ("rent", "rent"), ("cat:=", "cat:=")] {
+            assert_eq!(readable_filter(search), shown);
+        }
+    }
+
+    #[test]
+    fn money_in_and_out_count_every_transaction_while_the_summary_nets_each_category() {
+        let mut sold = payment(20261005, "Old car", 500.0);
+        sold.category = Some("Auto".into());
+        let mut repair = payment(20261010, "Repair", -800.0);
+        repair.category = Some("Auto".into());
+        let mut off = payment(20261011, "Paused", -70.0);
+        off.disabled = true;
+        let (mut db, cur) = db_with(vec![sold, repair, off]);
+        let view = month(&mut db, &cur, None);
+        assert_eq!((view.quick.income, view.quick.expenses), (500.0, -800.0));
+        assert_eq!(view.brief.iter().find(|r| r.desc == "Auto").unwrap().amount, -300.0);
+        assert_eq!(view.quick.closing - view.quick.opening, -300.0);
+    }
+
+    #[test]
+    fn a_search_without_a_match_names_the_nearest_month_that_has_one() {
+        let (mut db, cur) = db_with(vec![payment(20261005, "Rent", -600.0), payment(20270315, "Car tax", -200.0), payment(20270620, "Car tax", -200.0)]);
+        db.navigate_to_month(&Cal::from_int(20260801), 12, false).unwrap();
+        let mut find = |cur: &Cal, text: &str| {
+            let base = super::month(&mut db, &BudgetConfig::default(), cur, 20261027, MonthKey::default());
+            let f = Filter::new(text, 20261027).unwrap();
+            view(&base, &mut db, cur, Some(&f), text).elsewhere
+        };
+        assert_eq!(find(&cur, "tax"), Some(20270301));
+        assert_eq!(find(&Cal::from_int(20270401), "rent"), Some(20261001), "an earlier month when no later one matches");
+        assert_eq!((find(&cur, "rent"), find(&cur, "nothing like it")), (None, None));
+    }
+
+    #[test]
+    fn icons_follow_words_not_letters_inside_them() {
+        for (desc, icon) in [("Car loan", ph::CAR), ("Healthcare", ph::FIRST_AID), ("Daycare", ph::RECEIPT), ("Credit card", ph::CREDIT_CARD), ("Card payment", ph::CREDIT_CARD),
+            ("Las Vegas trip", ph::RECEIPT), ("Carpet cleaning", ph::RECEIPT), ("Petrol", ph::GAS_PUMP), ("Pets", ph::PAW_PRINT), ("Business lunch", ph::RECEIPT),
+            ("Personal training", ph::RECEIPT), ("Taxi", ph::RECEIPT), ("Property taxes", ph::FILE_TEXT), ("Payroll", ph::CURRENCY_DOLLAR), ("Groceries", ph::BASKET), ("Parent support", ph::RECEIPT)] {
+            assert_eq!(icon_for(None, desc, None), icon, "{desc}");
+        }
+        assert_eq!(icon_for(Some("icons/car2.png"), "Lease", None), ph::CAR);
     }
 
     fn monthly(start: i32, desc: &str, amount: f64) -> Payment {

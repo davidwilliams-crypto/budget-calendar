@@ -353,7 +353,9 @@ impl BudgetDb {
                 amt = last_payment_amount;
                 if !work.has_options_after(cv) { is_last = true; }
             }
-            if sticky { amt = work.amount_before_date(cv); }
+            // The last loan payment is what is left of the principal, also in an older file whose loan
+            // carries changed amounts forward.
+            if sticky && !(mode == END_MODE_LOAN_PAID && n + 1 == n_pays) { amt = work.amount_before_date(cv); }
             if !is_last && mode != END_MODE_INDEFINITE && n + 1 == n_pays && !work.has_options_after(cv) {
                 is_last = true;
             }

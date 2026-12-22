@@ -2,7 +2,7 @@
 
 This folder is a portable Android web app and private household service. It is built for deployment; it has not been deployed, and no public address has been assigned. A real hosting account, HTTPS domain, persistent volume, secret configuration and tested backup/recovery procedure are required before household use. Installing it on a physical Android phone still needs device verification.
 
-The service requires Node **24.19.0 or later in the 24.x line**, including built-in `node:sqlite`. It has no external npm dependencies. The browser runs the same Rust calculation engine as Windows, compiled to WebAssembly; rebuild it with `scripts/build-mobile.ps1` after engine changes.
+The service requires Node **24.24.0 or later in the 24.x line**, including built-in `node:sqlite`. It has no external npm dependencies. The browser runs the same Rust calculation engine as Windows, compiled to WebAssembly; rebuild it with `scripts/build-mobile.ps1` after engine changes.
 
 ## Build and package
 
@@ -47,6 +47,12 @@ The current implementation encrypts budget contents on the device. The final pri
 Use Chrome's **Install app** or **Add to Home screen** on the HTTPS page. Repeat on the second phone using its own account and the same budget invitation/key flow. Offline edits remain on that device until the service acknowledges synchronization; inspect visible conflicts before choosing a version. Export backups before clearing browser site storage or moving devices. Local file saves on Windows remain separate from shared synchronization.
 
 Use one active Budget Calendar tab or installed-app window per browser profile. A second tab explains how to return to the existing window, preserving its pending edits. Windows likewise allows shared-budget access in one application window at a time; close that window before opening sharing in another. Standalone Windows budgets remain available independently.
+
+The browser stores the offline budget, queue, undo history and outstanding conflicts together under a non-extractable device key. The account and household IDs are authenticated with the saved copy. On first launch after upgrading, the app encrypts older records it can read and leaves unreadable ones untouched for recovery. If a warning appears, unlock the affected household to retry. Older copies in browser backups may remain unencrypted.
+
+Signing out ends the session and removes the offline sign-in shortcut. It leaves saved budgets and their keys in this browser profile so pending edits can resume. Use a private profile on a screen-locked device. Only clear site data after all households have synced or you have verified their encrypted backups and saved their recovery keys.
+
+If two people edit at once, open **Review versions** to compare the entries, notes and balances that changed. Export pending work first if you might need it. **Reapply my edits** repeats the local edits on the latest household version. Choosing the household version discards the pending local changes after confirmation. A restore shows the changes it would make and adds a revision only after review.
 
 Encrypted client backups preserve the current working snapshot, including the effect of unsynchronized edits. They do not copy the entire replay queue or server history. Restore is reviewed and creates a new revision; it never silently replaces a newer server revision. The service still sees household names, account identities, membership and generic activity labels; financial entries and notes are encrypted in the client.
 

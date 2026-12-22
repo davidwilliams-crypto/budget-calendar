@@ -304,6 +304,29 @@ Test-Case 'refuses a missing build input manifest' {
     Assert-NoPublishedVersion $root
 }
 
+Test-Case 'discovers the nested Cargo build directory with no legacy manifest' {
+    $root = New-Fixture 'nested cargo output'
+    $old = Join-Path $root 'target/release/build/budget-gui-fixture/out/build-inputs-fixture-build-a.json'
+    $nested = Join-Path $root 'target/release/build/budget-gui/0123456789abcdef/out/build-inputs-fixture-build-a.json'
+    Write-Text $nested ([IO.File]::ReadAllText($old))
+    Remove-Item -LiteralPath $old
+    Invoke-Archive $root
+    $published = Join-Path $root 'local-releases/v0.3.0/build-inputs.json'
+    Assert-True ([IO.File]::ReadAllText($published) -ceq [IO.File]::ReadAllText($nested)) 'Wrong build manifest was archived.'
+}
+
+Test-Case 'checks both Cargo layouts for conflicting manifests before publication' {
+    $root = New-Fixture 'two cargo layouts'
+    $old = Join-Path $root 'target/release/build/budget-gui-fixture/out/build-inputs-fixture-build-a.json'
+    $nested = Join-Path $root 'target/release/build/budget-gui/abcdef0123456789/out/build-inputs-fixture-build-a.json'
+    Write-Text $nested 'different manifest for this build'
+    Assert-ArchiveFails $root 'Multiple different build input manifests'
+    Assert-NoPublishedVersion $root
+    Write-Text $nested ([IO.File]::ReadAllText($old))
+    Invoke-Archive $root
+    Assert-True ((Read-ReleaseManifest $root).build_id -ceq 'fixture-build-a') 'Identical manifests must be accepted.'
+}
+
 Test-Case 'refuses source changed since the executable was built' {
     $root = New-Fixture 'stale source'
     Write-Text (Join-Path $root 'budget-gui/src/main.rs') 'fn newer_source() {}'
@@ -370,6 +393,21 @@ Test-Case 'archive refuses untracked release inputs that no commit contains' {
     Assert-NoPublishedVersion $root
 }
 
+Test-Case 'archive refuses an ignored file inside a release input folder' {
+    $root = New-Fixture 'ignored release input'
+    Initialize-TestRepository $root
+    Write-Text (Join-Path $root '.git/info/exclude') ".env.*`n"
+    $ignored = 'scripts/.env.local.ps1'
+    Write-Text (Join-Path $root $ignored) '$signingKey = "generated fixture secret"'
+    # build.rs walks the same allowlist, so a real build lists the ignored file as an input too.
+    $manifestPath = Join-Path $root 'target/release/build/budget-gui-fixture/out/build-inputs-fixture-build-a.json'
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $manifest.inputs += [pscustomobject]@{ path = $ignored; fnv1a = [BudgetArchiveTestHash]::FileHash((Join-Path $root $ignored)) }
+    Write-Text $manifestPath ($manifest | ConvertTo-Json -Depth 5)
+    Assert-ArchiveFails $root 'uncommitted changes'
+    Assert-NoPublishedVersion $root
+}
+
 Test-Case 'archive records a dirty tree outside the release inputs without blocking' {
     $root = New-Fixture 'dirty notes outside inputs'
     Initialize-TestRepository $root
@@ -379,6 +417,21 @@ Test-Case 'archive records a dirty tree outside the release inputs without block
     $manifest = Read-ReleaseManifest $root
     Assert-True ($manifest.git_commit -ceq $head) 'A dirty tree must still record the HEAD commit.'
     Assert-True ($manifest.git_clean -eq $false) 'A dirty tree must be recorded as not clean.'
+}
+
+Test-Case 'archive refuses a branch that lacks work already published on origin/master' {
+    $root = New-Fixture 'git behind master'
+    Initialize-TestRepository $root
+    $released = (Invoke-TestGit $root @('rev-parse', 'HEAD'))[0]
+    [void](Invoke-TestGit $root @('commit', '--allow-empty', '-m', 'published fix'))
+    $fix = (Invoke-TestGit $root @('rev-parse', 'HEAD'))[0]
+    [void](Invoke-TestGit $root @('update-ref', 'refs/remotes/origin/master', $fix))
+    [void](Invoke-TestGit $root @('reset', '--soft', $released))
+    Assert-ArchiveFails $root '1 commit\(s\) already on origin/master'
+    Assert-NoPublishedVersion $root
+    [void](Invoke-TestGit $root @('merge', '--ff-only', 'refs/remotes/origin/master'))
+    Invoke-Archive $root | Out-Null
+    Assert-True ((Read-ReleaseManifest $root).git_commit -ceq $fix) 'A branch that contains origin/master must archive.'
 }
 
 Test-Case 'archive refuses a git work tree that has no commit to name' {
@@ -481,6 +534,8 @@ function New-InstallerFixture([string]$Name) {
     Invoke-Archive $root
     Copy-Item -LiteralPath (Join-Path $repository 'installer/build-installer.ps1') -Destination (Join-Path $root 'installer/build-installer.ps1') -Force
     Copy-Item -LiteralPath (Join-Path $repository 'installer/budget.nsi') -Destination (Join-Path $root 'installer/budget.nsi') -Force
+    # The welcome and finish pages' artwork, which the script compiles in.
+    Copy-Item -LiteralPath (Join-Path $repository 'installer/art') -Destination (Join-Path $root 'installer') -Recurse -Force
     Write-Text (Join-Path $root 'reference/sample.bgt') 'fixture sample budget, generated for tests'
     return $root
 }

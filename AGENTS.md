@@ -2,6 +2,8 @@
 
 Preserve the user's budget files and any open, unsaved work. Use generated fixtures under `target/` for tests. Never use, alter, overwrite or archive the user's `.bgt` files as test data. Do not close an open application draft to replace its executable; build and archive a new executable while leaving the running application alone.
 
+Before starting a release, run `git fetch origin` and merge `origin/master` into the working branch. A branch cut earlier silently drops fixes that were already released: 0.13.0 was built without 0.11.3 to 0.11.6. `scripts/archive-release.ps1` refuses a branch that lacks commits on the last fetched `origin/master`.
+
 For every delivered application change:
 
 1. Increment the semantic version in `budget-gui/Cargo.toml` and update the matching `budget-gui` entry in `Cargo.lock`. The GUI package version is the version source. Never reuse a published version for a changed executable or build identity.

@@ -163,9 +163,16 @@ impl Payment {
         }
         best.map_or(self.amount, |o| o.amount)
     }
+    /// Set the date's option. An older file may hold several for one date, of which the schedule shows
+    /// the last: they are replaced together, or the edit would not show.
     fn update(&mut self, date: i32, amount: f64, deleted: bool) {
         match self.option_index(date) {
-            Some(i) => { self.opt[i].amount = amount; self.opt[i].deleted = deleted; }
+            Some(i) => {
+                self.opt[i].amount = amount;
+                self.opt[i].deleted = deleted;
+                let mut n = 0;
+                self.opt.retain(|o| { n += 1; n <= i + 1 || o.date != date });
+            }
             None => self.opt.push(PaymentOption { date, amount, deleted }),
         }
     }
