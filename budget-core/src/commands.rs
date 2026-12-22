@@ -322,7 +322,10 @@ fn put_payment_from(db: &mut BudgetDb, edited: Payment, id: i32, date: i32) -> R
         if matches!(schedule.end_mode(), END_MODE_LOAN_PAID | END_MODE_N_PAYS) { schedule.set_end_mode(END_MODE_INDEFINITE); }
         self::cut(&schedule, date).first.ok_or_else(|| no_occurrences_from(date))?
     };
-    let mut later = later_part(&edited, &cut, first, k, paid, None, &BTreeSet::new())?;
+    // "One time" from a later date is that date's payment alone, not a count the earlier ones used up.
+    let one_time = |p: &Payment| p.end_mode() == END_MODE_N_PAYS && p.n_pays == 1;
+    let made = if one_time(&edited) && !one_time(&original) { 0 } else { k };
+    let mut later = later_part(&edited, &cut, first, made, paid, None, &BTreeSet::new())?;
     // A sticky payment carries its last dated amount into the new record unless the amount changed.
     if original.is_sticky() && later.is_sticky() && !later.is_tentative() && edited.amount == original.amount {
         let carried = original.amount_before_date(cut.boundary);

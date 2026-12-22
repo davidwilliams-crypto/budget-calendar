@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {loadEngine,dateInput} from '../public/engine.mjs';
-import {paymentCommand,seriesAmount,dateMovePreview,paymentDates,balanceCommand,lastWeekdayLabel} from '../public/editor-scope.mjs';
+import {changesSchedule,isOneTime,moneyInput,parseMoney,settleDates,paymentCommand,seriesAmount,dateMovePreview,paymentDates,balanceCommand,lastWeekdayLabel} from '../public/editor-scope.mjs';
 import {upcomingEntries} from '../public/state.mjs';
 // Generated fixtures against the shipped engine: these are the phone form's money rules.
 const wasm=await readFile(new URL('../public/budget_engine.wasm',import.meta.url));
@@ -116,4 +116,69 @@ test('tiles and Coming up leave out disabled payments and agree with the balance
  const data=request({action:'forecast',snapshot,today,from:20261030,to:20261129}),entries=upcomingEntries(data);
  assert.deepEqual(entries.map(({t,date})=>[date,t.description]),[[20261101,'Kept'],[20261103,'Pay']]);assert.deepEqual(data.totals,{moneyIn:250,moneyOut:100});
  assert.equal(data.days.at(-1).closingBalance-data.days[0].openingBalance,data.totals.moneyIn-data.totals.moneyOut);
+});
+
+// ---- Money rules found in the 0.14.0 review ----
+const oneTime={amount:-20,description:'Dentist',start_date:20261110,end_date:20261110,n_pays:1,frequency:1,freq_type:'m',flags:48};
+const full=(snapshot,shown,date,scope,changes={},extra={})=>{const record=snapshot.payments[0];return paymentCommand(submitted(record,shown,date,scope,changes),{id:record.id,original:record.payment,shown,date,...extra})};
+const figures=(snapshot,from,to)=>transactions(snapshot,from,to).map(t=>[t.date,t.amount]);
+test('amounts are read as people write them, and never guessed at',()=>{
+ assert.deepEqual(['12.50','12,50','1,250.50','1,250','$40','.5','1250'].map(v=>parseMoney(v)),[12.5,12.5,1250.5,1250,40,.5,1250]);
+ for(const bad of ['','1e3','12,5,0','1.2.3','abc','-5','12.345','1,25.00','Infinity'])assert.throws(()=>parseMoney(bad),undefined,bad);
+ assert.equal(parseMoney('33.333333333',{typed:false}),33.333333333);assert.equal(parseMoney('\u22125.25',{negative:true}),-5.25);
+ assert.deepEqual([moneyInput(186.4),moneyInput(1500),moneyInput(100/3)],['186.40','1500.00',String(100/3)]);
+ assert.deepEqual(balanceCommand(20261030,'-1,250.5',null),{type:'balance',date:20261030,amount:-1250.5});
+});
+test('moving a corrected or already moved entry never counts it twice',()=>{
+ let snapshot=setup(oneTime);const id=snapshot.payments[0].id;
+ snapshot=apply(snapshot,{type:'transaction',id,date:20261110,amount:-25,note:'Bring card',flag:';',scope:'one'});
+ let command=full(snapshot,-25,20261110,undefined,{date:'2026-11-12',note:'Bring card',flag:';'},{single:true});
+ let after=transactions(apply(snapshot,command),20261001,20261231);assert.deepEqual(after.map(t=>[t.date,t.amount,t.note,t.flag]),[[20261112,-25,'Bring card',';']]);
+ snapshot=apply(snapshot,{type:'move',id,from:20261110,to:20261113,amount:-25});
+ command=full(snapshot,-25,20261113,undefined,{date:'2026-11-20'},{single:true});assert.deepEqual(figures(apply(snapshot,command),20261001,20261231),[[20261120,-25]]);
+ // The same date in a series: its own amount moves with it.
+ snapshot=setup({...rent,flags:16,start_date:20260115,end_date:20260115});const rentId=snapshot.payments[0].id;
+ snapshot=apply(snapshot,{type:'transaction',id:rentId,date:20261115,amount:-1725.5,note:'',flag:'^',scope:'one'});
+ assert.deepEqual(figures(apply(snapshot,full(snapshot,-1725.5,20261115,'future',{date:'2026-11-17'})),20261001,20270131),[[20261015,-1500],[20261117,-1725.5],[20261217,-1500],[20270117,-1500]]);
+});
+test('a typed amount shows on the open date even when that date has its own amount',()=>{
+ let snapshot=setup({...rent,flags:16,start_date:20260115,end_date:20260115});const id=snapshot.payments[0].id;
+ for(const date of [20261115,20270115])snapshot=apply(snapshot,{type:'transaction',id,date,amount:-1725.5,note:'',flag:'^',scope:'one'});
+ for(const scope of ['future','all'])assert.deepEqual(figures(apply(snapshot,full(snapshot,-1725.5,20261115,scope,{amount:'1600'},{typed:true})),20261101,20270131),[[20261115,-1600],[20261215,-1600],[20270115,-1725.5]],scope);
+ // With changed amounts carried forward, the open date follows an earlier change.
+ snapshot=setup({...rent,flags:16+256,start_date:20260115,end_date:20260115,opt:[{date:20260915,amount:-1550,deleted:false}]});
+ for(const scope of ['future','all'])assert.deepEqual(figures(apply(snapshot,full(snapshot,-1550,20261115,scope,{amount:'1600'},{typed:true})),20261015,20261231),[[20261015,-1550],[20261115,-1600],[20261215,-1600]],scope);
+});
+test('one time keeps the open date, not the first date of the series',()=>{
+ const snapshot=setup({...rent,flags:16,start_date:20260115,end_date:20260115});
+ assert.deepEqual(figures(apply(snapshot,full(snapshot,-1500,20261115,'all',{repeat:'once'})),20260101,20270131),[[20261115,-1500]]);
+ const ahead=figures(apply(snapshot,full(snapshot,-1500,20261115,'future',{repeat:'once'})),20260101,20270131);assert.equal(ahead.length,11);assert.equal(ahead.at(-1)[0],20261115);
+});
+test('a count or an end date entered from a later date covers the payments already made',()=>{
+ const snapshot=setup({...rent,flags:16,start_date:20260115,end_date:20260115});
+ for(const scope of ['all','future'])for(const changes of [{end_mode:'48',n_pays:'12'},{end_mode:'32',end_date:'2026-12-20'}]){
+  const seen=dates(apply(snapshot,full(snapshot,-1500,20261115,scope,changes)),20260101,20280131);assert.equal(seen.length,12,scope+JSON.stringify(changes));assert.equal(seen.at(-1),20261215);
+ }
+});
+test('a one-time entry saves its details and its paid status together',()=>{
+ let snapshot=setup(oneTime);const save=changes=>{snapshot=apply(snapshot,full(snapshot,-20,20261110,undefined,changes,{single:true}))},entry=()=>transactions(snapshot,20261101,20261130)[0];
+ save({flag:';',category:'Health'});assert.deepEqual([entry().flag,entry().category],[';','Health']);save({flag:'^'});assert.equal(entry().flag,'^');
+ assert.equal(isOneTime(snapshot.payments[0].payment),true);assert.equal(isOneTime(rent),false);
+});
+test('a note follows its payment to the date that really shows',()=>{
+ const add=payment=>{let snapshot=request({action:'new',id:'form-fixture',name:'Fixture',timeZone:'America/Halifax',today});
+  const data=submitted({payment},payment.amount,payment.start_date,undefined,{note:'Call first'}),command=paymentCommand(data,{date:payment.start_date});
+  settleDates(command,payment.start_date,payment.start_date,trial=>dates(apply(snapshot,trial),20261001,20270131));return transactions(apply(snapshot,command),20261001,20270131).filter(t=>t.note).map(t=>[t.date,t.note])};
+ assert.deepEqual(add({...rent,start_date:20261107,end_date:20261107,flags:17}),[[20261109,'Call first']],'Saturday the 7th shows on Monday');
+ assert.deepEqual(add({...rent,start_date:20261106,end_date:20261106,freq_type:'L',flags:16}),[[20261127,'Call first']]);
+ assert.deepEqual(add({...rent,start_date:20261110,end_date:20261110,flags:16}),[[20261110,'Call first']]);
+});
+test('every change that can rewrite dates is previewed, and others are not',()=>{
+ const p={...rent,n_pays:1,loan_amount:0,disabled:false};
+ for(const change of [{start_date:20260102},{freq_type:'w'},{frequency:2},{disabled:true},{flags:17+4},{flags:1+32},{flags:1+48,n_pays:3}])assert.equal(changesSchedule(p,{...p,...change}),true,JSON.stringify(change));
+ for(const change of [{amount:-2},{category:'Home'},{end_date:20270101},{n_pays:5},{flags:17+8},{flags:17+256}])assert.equal(changesSchedule(p,{...p,...change}),false,JSON.stringify(change));
+ const label=String;
+ assert.match(dateMovePreview({scope:'all',before:[20260115,20261015,20261115],after:[20260115,20261015,20261115],when:20261115,date:20261115,label,switched:'off'}),/2 earlier payments \(20260115 to 20261015\) also stop counting, so past balances will change/);
+ assert.equal(dateMovePreview({scope:'future',before:[20261115],after:[20261115],when:20261115,date:20261115,label,switched:'off'}),null);
+ assert.match(dateMovePreview({scope:'all',before:[1,2,3,4,5].map(n=>20261100+n),after:[1,2,3,4].map(n=>20261100+n),when:20261101,date:20261101,label}),/have 4 payments \(was 5\)/);
 });

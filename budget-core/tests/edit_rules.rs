@@ -273,6 +273,18 @@ fn a_name_used_both_ways_is_explained() {
     assert!(clash.contains("“Market” is already the name of a payment"), "{clash}");
 }
 
+#[test]
+fn one_time_from_a_later_date_keeps_that_payment_alone() {
+    let mut db = budget(20260315);
+    let id = put_payment(&mut db, monthly(20260115, "Gym", -40.0), None).unwrap();
+    let mut edited = db.payments[0].clone();
+    edited.set_end_mode(END_MODE_N_PAYS);
+    edited.n_pays = 1;
+    edited.start_date = 20260415;
+    apply_payment(&mut db, edited, Some(id), Some(20260415)).unwrap();
+    assert_eq!(shown(&mut db).iter().map(|t| t.0).collect::<Vec<_>>(), [20260115, 20260215, 20260315, 20260415]);
+}
+
 // ---------- random schedules ----------
 
 /// A small repeatable generator (splitmix64), so a failure names a seed that reproduces it.

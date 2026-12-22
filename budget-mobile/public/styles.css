@@ -1524,3 +1524,89 @@ dialog .lead {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* A row to tap is as tall as a finger, and grows with larger text instead of cutting it off. */
+.check {
+  min-height: 48px;
+  margin: 2px 0;
+  padding: 6px 0;
+}
+.page-heading .quiet-button,
+.section-heading .quiet-button {
+  flex: none;
+  white-space: nowrap;
+}
+/* Messages for an open dialog stay in view above its fields. */
+.sheet-message {
+  position: sticky;
+  top: 73px;
+  z-index: 2;
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--notice);
+  color: #fff;
+  font-size: 0.88rem;
+  line-height: 1.5;
+}
+/* Save stays in reach while a long entry form scrolls. */
+form[data-draft] .form-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin-inline: -20px;
+  padding: 10px 20px;
+  background: var(--sheet);
+  border-top: 1px solid var(--line);
+}
+.day.negative:not(.selected) {
+  background: var(--error-bg);
+  color: var(--error-ink);
+}
+.day.negative:not(.selected) small {
+  color: var(--error-ink);
+}
+.last-set {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+}
+.last-set strong {
+  color: var(--green);
+}
+.unpaid {
+  margin: 0 0 12px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: var(--surface);
+}
+.unpaid summary {
+  min-height: 48px;
+  padding: 13px 0;
+  font-size: 0.88rem;
+  font-weight: 650;
+}
+.unpaid-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+}
+.unpaid-row .entry {
+  flex: 1;
+  min-width: 0;
+  min-height: 60px;
+  margin: 0;
+  padding: 10px 0;
+  border: 0;
+}
+.unpaid-row > .secondary {
+  flex: none;
+  min-height: 44px;
+  padding: 8px 14px;
+}
+.panel h3 {
+  margin: 14px 0 0;
+}

@@ -14,7 +14,13 @@ import {
   dateMovePreview,
   paymentDates,
   balanceCommand,
-  lastWeekdayLabel
+  lastWeekdayLabel,
+  parseMoney,
+  moneyInput,
+  formValues,
+  settleDates,
+  changesSchedule,
+  isOneTime
 } from './editor-scope.mjs';
 import { claimWriterLock } from './writer-lock.mjs';
 import { openStorage } from './storage.mjs';
@@ -38,7 +44,7 @@ let db,
   budget,
   state,
   key,
-  passcodeSet = false,
+  passcodeSet = null, // null until the service has said whether there is one
   page = 'today',
   authMode = 'login',
   authError = '',
@@ -50,7 +56,10 @@ let db,
   selectedDate,
   history = [],
   members = [],
+  invites = [],
   budgets = [],
+  unpaidOpen = false,
+  signInNeeded = false,
   installPrompt,
   contextEpoch = 0,
   transitioning = false,
@@ -115,13 +124,15 @@ function clearHousehold() {
   state = null;
   budget = null;
   key = null;
-  passcodeSet = false;
+  passcodeSet = null;
   history = [];
   members = [];
+  invites = [];
   agendaLimit = 12;
   lastStoredSync = lastSync = null;
   selectedDate = null;
   syncError = '';
+  signInNeeded = false;
   const notice = document.querySelector('#notice');
   notice.classList.remove('visible');
   notice.replaceChildren();
@@ -140,6 +151,18 @@ async function readRemote(remote, localKey, id) {
 const button = (text, action, classes = 'secondary', extra = '') =>
   `<button class="${classes}" data-action="${action}" ${extra}>${text}</button>`;
 function notify(text, undoId) {
+  // An open dialog covers the page, so a message under it would never be seen.
+  if (sheet.open) {
+    let message = sheet.querySelector('.sheet-message');
+    if (!message) {
+      message = document.createElement('p');
+      message.className = 'sheet-message';
+      message.setAttribute('role', 'status');
+      sheet.querySelector('.sheet-top').after(message);
+    }
+    message.textContent = text;
+    return;
+  }
   const n = document.querySelector('#notice');
   n.textContent = text;
   n.classList.toggle('with-undo', Boolean(undoId));
@@ -156,22 +179,20 @@ function notify(text, undoId) {
   clearTimeout(notify.timer);
   notify.timer = setTimeout(() => n.classList.remove('visible'), undoId ? 8000 : 6500);
 }
+// The message is about what was just tapped. Only synchronize reports that syncing failed.
 function fail(error) {
-  if (error instanceof OfflineError) {
-    notify(error.message);
-    render();
-    return;
-  }
-  syncError = error.message || String(error);
-  notify(syncError);
+  const text = error.message || String(error);
+  if (!state && !(error instanceof OfflineError)) syncError = text;
+  notify(text);
   render();
 }
 let dialogTrigger = null,
+  actionTrigger = null,
   agendaLimit = 12;
 function guardDraft(form) {
   // Store the initial field values in this dialog only. Changing a field
   // back to its original value should not force a discard confirmation.
-  const current = () => JSON.stringify(Array.from(new FormData(form).entries()));
+  const current = () => formValues(form);
   let original, editing, scroll;
   queueMicrotask(() => {
     if (form.isConnected) original = current();
@@ -225,7 +246,9 @@ function guardDraft(form) {
 }
 
 function modal(title, content, submit) {
-  if (!sheet.open) dialogTrigger = document.activeElement;
+  // A dialog that opens after a wait finds its button disabled and the focus already gone.
+  if (!sheet.open)
+    dialogTrigger = root.contains(document.activeElement) ? document.activeElement : actionTrigger;
   sheet.innerHTML = `<div class="sheet-top"><h2 id="dialog-title" tabindex="-1">${esc(title)}</h2><button class="sheet-close" aria-label="Close dialog" type="button">×</button></div>${content}`;
   sheet.setAttribute('aria-labelledby', 'dialog-title');
   sheet.oncancel = null;
@@ -485,7 +508,7 @@ function render() {
   } catch (e) {
     content = `<div class="error-box" role="alert">${esc(e.message)}</div>${page === 'calendar' ? button('Jump to today', 'calendar-now') : ''}`;
   }
-  root.innerHTML = `<div class="app-shell"><header class="topbar household-bar"><img src="./icon-192.png" class="brand-mark" alt=""><div class="brand"><strong>${esc(state.value.working.name)}</strong></div>${statusMarkup()}<button class="avatar" data-action="settings" aria-label="Open settings">${esc(user.username.slice(0, 1).toUpperCase())}</button></header>${state.value.conflict ? conflictView() : ''}${syncError && !isOffline() ? `<div class="error-box" role="alert">${esc(syncError)} ${button('Retry', 'sync', 'quiet-button')}</div>` : ''}<main>${content}</main><nav class="bottom-nav" aria-label="Main navigation">${navigation()}</nav></div>`;
+  root.innerHTML = `<div class="app-shell"><header class="topbar household-bar"><img src="./icon-192.png" class="brand-mark" alt=""><div class="brand"><strong>${esc(state.value.working.name)}</strong></div>${statusMarkup()}<button class="avatar" data-action="settings" aria-label="Open settings">${esc(user.username.slice(0, 1).toUpperCase())}</button></header>${state.value.conflict ? conflictView() : ''}${syncError && !isOffline() ? `<div class="error-box" role="alert">${esc(syncError)} ${signInNeeded ? button('Sign in again', 'reauth', 'secondary') : button('Retry', 'sync', 'quiet-button')}</div>` : ''}<main>${content}</main><nav class="bottom-nav" aria-label="Main navigation">${navigation()}</nav></div>`;
   bindPage();
   showUpdate();
   if (previous) replacementFor(previous)?.focus({ preventScroll: true });
@@ -518,20 +541,55 @@ function upcomingList(upcoming, now) {
    <ul class="entry-list">${entries.map((t) => entryMarkup(t, date)).join('')}</ul>`;
   }).join('');
 }
+// Bills from the last month nobody has marked paid. Shown once the household marks entries paid at all.
+function unpaidEntries(now) {
+  const marks = state.value.working.payments.some(
+    ({ payment: p }) => p.flag_value === ';' || p.flag?.some((f) => f.value === ';')
+  );
+  return marks
+    ? forecast(offsetDate(now, -31), offsetDate(now, -1)).days.flatMap((d) =>
+        d.transactions
+          .filter((t) => !t.disabled && t.flag !== ';' && t.amount < 0)
+          .map((t) => ({ t, date: d.date }))
+      )
+    : [];
+}
+function unpaidPanel(now) {
+  const list = unpaidEntries(now);
+  if (!list.length) return '';
+  return `<details class="unpaid" ${unpaidOpen ? 'open' : ''}><summary>Not marked paid · last 31 days <span class="badge">${list.length}</span></summary><ul class="entry-list">${list
+    .map(
+      ({ t, date }) =>
+        `<li class="unpaid-row"><button class="entry" data-action="entry" data-id="${esc(t.id)}" data-date="${date}"><span class="entry-main"><span class="entry-title">${esc(t.description)}</span><span class="entry-sub">${esc(dateLabel(date, { weekday: 'short', month: 'short', day: 'numeric' }))}</span></span><span class="entry-amount">${esc(money(t.amount))}</span></button>${button('Paid', 'paid', 'secondary', `data-id="${esc(t.id)}" data-date="${date}" aria-label="Mark ${esc(t.description)} on ${esc(dateLabel(date))} paid"`)}</li>`
+    )
+    .join('')}</ul></details>`;
+}
 function todayView() {
   const now = today(),
     data = forecast(),
     current = data.days.find((d) => d.date === now),
     upcoming = upcomingEntries(data),
-    low = data.lowPoint;
+    low = data.lowPoint,
+    lastSet = (state.value.working.adjustments?.opt || [])
+      .filter((o) => !o.deleted && o.date <= now)
+      .reduce((latest, o) => Math.max(latest, o.date), 0);
   return `<div class="page-heading compact-heading"><div><h1>Today</h1><p>${esc(dateLabel(now, { weekday: 'long', month: 'long', day: 'numeric' }))}</p></div></div>
  <div class="dashboard-grid"><section class="overview" aria-label="Forecast overview">
   <div class="balance-card"><h2>Projected closing balance</h2><div class="balance-amount">${esc(money(current?.closingBalance))}</div>
   ${low ? `<button class="balance-bottom" data-action="forecast-day" data-date="${low.date}"><span>31-day low · ${esc(dateLabel(low.date))}</span><strong class="${low.balance < 0 ? 'low' : ''}">${esc(money(low.balance))} <span aria-hidden="true">›</span></strong></button>` : ''}</div>
-  ${!current?.adjusted && !state.value.working.adjustments?.opt?.length ? button('Set today’s balance', 'balance-today', 'secondary wide starting-balance') : ''}
+  ${
+   lastSet
+     ? button(
+         `<span>Balance last set ${lastSet === now ? 'today' : esc(dateLabel(lastSet))}</span><strong>Update</strong>`,
+         'balance-today',
+         'secondary wide starting-balance last-set'
+       )
+     : button('Set today’s balance', 'balance-today', 'secondary wide starting-balance')
+ }
   <div class="metrics"><div class="metric"><span>Income · next 31 days</span><strong class="income">${esc(money(data.totals.moneyIn))}</strong></div>
   <div class="metric"><span>Expenses · next 31 days</span><strong>${esc(money(data.totals.moneyOut))}</strong></div></div></section>
  <section><div class="section-heading"><h2>Coming up</h2>${addButton()}</div>
+ ${unpaidPanel(now)}
  ${upcoming.length ? upcomingList(upcoming, now) : '<div class="empty">No entries planned in the next 31 days.</div>'}
  ${upcoming.length > agendaLimit ? button(`Show more (${upcoming.length - agendaLimit} remaining)`, 'more-entries', 'secondary wide') : ''}
  ${button('See calendar →', 'calendar', 'quiet-button')}</section></div>
@@ -551,7 +609,7 @@ function calendarView() {
     .map((d) => {
       const active = d.transactions.some((t) => !t.disabled),
         label = dateLabel(d.date, { weekday: 'long', month: 'long', day: 'numeric' });
-      return `<button class="day ${d.date === selected ? 'selected' : ''} ${d.date === now ? 'today' : ''}" data-action="day" data-date="${d.date}" tabindex="${d.date === selected ? 0 : -1}" ${d.date === now ? 'aria-current="date"' : ''} aria-pressed="${d.date === selected}" aria-label="${d.date % 100} ${esc(money(d.closingBalance))} closing balance, ${esc(label)}${active ? ', entries planned' : ''}${d.adjusted ? ', balance set' : ''}">
+      return `<button class="day ${d.date === selected ? 'selected' : ''} ${d.date === now ? 'today' : ''} ${d.closingBalance < 0 ? 'negative' : ''}" data-action="day" data-date="${d.date}" tabindex="${d.date === selected ? 0 : -1}" ${d.date === now ? 'aria-current="date"' : ''} aria-pressed="${d.date === selected}" aria-label="${d.date % 100} ${esc(money(d.closingBalance))} closing balance${d.closingBalance < 0 ? ', below zero' : ''}, ${esc(label)}${active ? ', entries planned' : ''}${d.adjusted ? ', balance set' : ''}">
    <span>${d.date % 100}</span> <small>${esc(money(d.closingBalance))}</small>
    <span class="day-marks" aria-hidden="true">${active ? '<i class="dot"></i>' : ''}${d.adjusted ? '<i class="balance-mark"></i>' : ''}</span></button>`;
     })
@@ -562,7 +620,7 @@ function calendarView() {
   ${button('›', 'month-step', 'secondary', `aria-label="Next month" data-date="${offsetDate(last, 1)}" ${last >= 99991231 ? 'disabled' : ''}`)}</div></div>
  <div class="month-grid" role="group" aria-label="Calendar days. Use arrow keys to move by day or week.">${['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((n) => `<span class="weekday">${n}</span>`).join('')}${'<span></span>'.repeat(start.getUTCDay())}${cells}</div>
  <section aria-labelledby="selected-day"><div class="selected-summary"><div><h2 id="selected-day" tabindex="-1">${esc(dateLabel(selected, { weekday: 'long', month: 'short', day: 'numeric' }))}</h2>
- <span>Projected closing balance</span><strong>${esc(money(day?.closingBalance))}</strong></div>
+ <span>Projected closing balance</span><strong class="${day?.closingBalance < 0 ? 'expense' : ''}">${esc(money(day?.closingBalance))}</strong></div>
  ${button(day?.adjusted ? 'Change balance' : 'Set balance', 'balance', 'quiet-button')}</div>
  ${day?.adjusted ? `<p class="balance-set">◆ Balance set to ${esc(money(day.closingBalance))}. Later days build from this figure.</p>` : ''}
  ${day?.note ? `<p class="help">${esc(day.note)}</p>` : ''}
@@ -590,7 +648,7 @@ function activityView() {
   return `<div class="page-heading"><div><p class="eyebrow">A shared picture</p><h1>Household activity.</h1><p>Changes acknowledged by your private service.</p></div>${button('Refresh', 'refresh-activity', 'quiet-button')}</div>${undoPanel()}<div class="panel">${history.length ? history.map((h) => `<div class="activity-row"><div class="row"><strong>${esc(h.summary || 'Budget created')}</strong><span class="badge">v${esc(h.revision)}</span></div><small>${esc(h.author?.username || 'Household member')} · ${esc(new Date(h.createdAt).toLocaleString())}</small>${button('Review this snapshot', 'history-review', 'quiet-button', `data-revision="${esc(h.revision)}"`)}</div>`).join('') : '<p>No activity loaded yet. Reconnect and refresh to see shared changes.</p>'}</div>${state.value.pending.length ? `<div class="panel"><h2>Only on this device</h2><p>${state.value.pending.length} pending change(s). They are saved locally and will appear in shared activity after the service acknowledges them.</p></div>` : ''}`;
 }
 function settingsView() {
-  return `<div class="page-heading"><div><p class="eyebrow">Make it yours</p><h1>Your household.</h1><p>Private by design. Shared by invitation.</p></div></div><div class="panel"><h2>Account & connection</h2><p>Signed in as <strong>${esc(user.username)}</strong><br>${esc(location.origin)}<br>Role: ${esc(budget.role || 'member')}</p>${button('Sync now', 'sync', 'secondary')} ${button('Sign in again', 'reauth', 'quiet-button')} ${button('Sign out', 'logout', 'quiet-button')}<p class="help">Pending changes remain on this device. Signing out does not clear your locally saved budget.</p>${budgets.length > 1 ? `<label>Open household<select id="budget-picker">${budgets.map((b) => `<option value="${esc(b.id)}" ${b.id === budget.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>` : ''}</div><div class="panel"><div class="row"><h2>Members</h2>${button('Refresh', 'refresh-members', 'quiet-button')}</div>${members.map((m) => `<div class="member"><span class="avatar member-avatar" aria-hidden="true">${esc(m.username.slice(0, 1).toUpperCase())}</span><div><strong>${esc(m.username)}</strong><small>${esc(m.role)}</small></div>${budget.role === 'owner' && m.role !== 'owner' ? button('Revoke', 'revoke', 'quiet-button danger', `data-id="${esc(m.id)}"`) : ''}</div>`).join('')}${budget.role === 'owner' ? button('Invite a household member', 'invite', 'secondary wide') : ''}${button('Accept an invitation', 'join', 'quiet-button')}</div><div class="panel"><h2>Passcode, recovery & backups</h2><p>Members unlock this household on a new device with its passcode. Your account password cannot decrypt a budget; the recovery key is the emergency backup if the passcode is lost.</p><div class="stack">${budget.role === 'owner' ? button(passcodeSet ? 'Change household passcode' : 'Set household passcode', 'passcode', 'secondary wide') : ''}${budget.role === 'owner' && passcodeSet ? button('Remove household passcode', 'passcode-remove', 'quiet-button danger') : ''}${passcodeSet ? button('Show recovery key', 'show-key', 'quiet-button') : ''}${button('Export encrypted backup', 'backup', 'secondary wide')}${button('Restore encrypted backup', 'restore', 'secondary wide')}${button('Export budget file (.bgt)', 'export-bgt', 'secondary wide')}${button('Create another household', 'create', 'quiet-button')}</div><p class="help">A backup includes one current local snapshot with pending edits reflected in it. The replay queue and server history are retained separately. Choose a password to protect a .bgt file. Keep the password with your recovery information.</p></div><div class="panel"><h2>On your home screen</h2><p>In Android Chrome, open the browser menu and choose “Add to Home screen” or “Install app”. Open this app once online to cache its calculation engine. ${installPrompt ? 'An install action is ready below.' : ''}</p>${installPrompt ? button('Install Budget Calendar', 'install', 'secondary wide') : ''}<p class="help">Browser storage can be cleared or evicted. A local save is not a shared backup; “Synced” means the service acknowledged your changes.</p></div>`;
+  return `<div class="page-heading"><div><p class="eyebrow">Make it yours</p><h1>Your household.</h1><p>Private by design. Shared by invitation.</p></div></div><div class="panel"><h2>Account & connection</h2><p>Signed in as <strong>${esc(user.username)}</strong><br>${esc(location.origin)}<br>Role: ${esc(budget.role || 'member')}</p>${button('Sync now', 'sync', 'secondary')} ${button('Sign in again', 'reauth', 'quiet-button')} ${button('Sign out', 'logout', 'quiet-button')}<p class="help">Pending changes remain on this device. Signing out does not clear your locally saved budget.</p>${budgets.length > 1 ? `<label>Open household<select id="budget-picker">${budgets.map((b) => `<option value="${esc(b.id)}" ${b.id === budget.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>` : ''}</div><div class="panel"><div class="row"><h2>Members</h2>${button('Refresh', 'refresh-members', 'quiet-button')}</div>${members.map((m) => `<div class="member"><span class="avatar member-avatar" aria-hidden="true">${esc(m.username.slice(0, 1).toUpperCase())}</span><div><strong>${esc(m.username)}</strong><small>${esc(m.role)}</small></div>${budget.role === 'owner' && m.role !== 'owner' ? button('Revoke', 'revoke', 'quiet-button danger', `data-id="${esc(m.id)}"`) : ''}</div>`).join('') || '<p class="help">Connect to see who shares this household.</p>'}${invites.length ? `<h3>Waiting invitations</h3>${invites.map((i) => `<div class="member"><div><strong>${esc(i.recipient)}</strong><small>Expires ${esc(new Date(i.expiresAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}</small></div>${button('Cancel', 'cancel-invite', 'quiet-button danger', `data-id="${esc(i.id)}" aria-label="Cancel the invitation for ${esc(i.recipient)}"`)}</div>`).join('')}` : ''}${budget.role === 'owner' ? button('Invite a household member', 'invite', 'secondary wide') : ''}${button('Accept an invitation', 'join', 'quiet-button')}</div><div class="panel"><h2>Passcode, recovery & backups</h2><p>Members unlock this household on a new device with its passcode. Your account password cannot decrypt a budget; the recovery key is the emergency backup if the passcode is lost.</p><div class="stack">${passcodeSet === null ? '<p class="help">Connect to see or change the household passcode.</p>' : ''}${budget.role === 'owner' && passcodeSet !== null ? button(passcodeSet ? 'Change household passcode' : 'Set household passcode', 'passcode', 'secondary wide') : ''}${budget.role === 'owner' && passcodeSet ? button('Remove household passcode', 'passcode-remove', 'quiet-button danger') : ''}${passcodeSet ? button('Show recovery key', 'show-key', 'quiet-button') : ''}${button('Export encrypted backup', 'backup', 'secondary wide')}${button('Restore encrypted backup', 'restore', 'secondary wide')}${button('Export budget file (.bgt)', 'export-bgt', 'secondary wide')}${button('Create another household', 'create', 'quiet-button')}</div><p class="help">A backup includes one current local snapshot with pending edits reflected in it. The replay queue and server history are retained separately. Choose a password to protect a .bgt file. Keep the password with your recovery information.</p></div><div class="panel"><h2>On your home screen</h2><p>In Android Chrome, open the browser menu and choose “Add to Home screen” or “Install app”. Open this app once online to cache its calculation engine. ${installPrompt ? 'An install action is ready below.' : ''}</p>${installPrompt ? button('Install Budget Calendar', 'install', 'secondary wide') : ''}<p class="help">Browser storage can be cleared or evicted. A local save is not a shared backup; “Synced” means the service acknowledged your changes.</p></div>`;
 }
 function conflictView() {
   return `<section class="warning-box" role="alert"><h2>Two versions need your review.</h2><p>Your edits are safe on this device. Another device saved a newer revision. Review both before choosing what to keep.</p>${button('Review versions', 'review-conflict', 'secondary')}</section>`;
@@ -628,6 +686,9 @@ function bindPage() {
       return;
     }
     openBudget(event.target.value).catch(fail);
+  });
+  document.querySelector('.unpaid')?.addEventListener('toggle', (event) => {
+    unpaidOpen = event.target.open;
   });
 }
 
@@ -747,7 +808,8 @@ async function openBudget(id, epoch = ++contextEpoch) {
       requestKey(id);
       return;
     }
-    const cached = await db.get(cacheKey);
+    const cached = await db.get(cacheKey),
+      household = await db.get(`household:${accountId}:${id}`);
     if (!current()) return;
     let nextState,
       nextBudget = meta;
@@ -773,6 +835,8 @@ async function openBudget(id, epoch = ++contextEpoch) {
     state = nextState;
     budget = nextBudget;
     key = candidateKey;
+    members = household?.members || [];
+    passcodeSet = household?.passcodeSet ?? null;
     lastStoredSync = lastSync = syncedAt;
     selectedDate = householdToday(nextState.value.working.timeZone);
     transitioning = false;
@@ -1110,18 +1174,23 @@ function joinBudget() {
     }
   );
 }
-function paymentForm(record, transaction, date) {
+function paymentForm(record, transaction, date, { single, count }) {
   const p = record?.payment || {},
     amount = transaction?.amount ?? p.amount ?? 0,
-    repeat = record ? ((p.flags & 240) === 48 && p.n_pays === 1 ? 'once' : 'repeat') : 'once';
+    once = !record || isOneTime(p),
+    ends = once ? 16 : p.flags & 240,
+    on = dateLabel(date, { month: 'short', day: 'numeric' }),
+    categories = [
+      ...new Set(state.value.working.payments.map((r) => r.payment.category).filter(Boolean))
+    ].sort((a, b) => a.localeCompare(b));
   return `<form id="payment-form" data-draft data-start="${dateInput(p.start_date || date)}">
- ${record ? `<p class="edit-context"><strong>${esc(p.description)}</strong> · ${esc(dateLabel(date, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }))}</p><label>Apply changes to<select name="scope"><option value="one">This date only</option><option value="future">This date and later</option><option value="all">Whole series</option></select><small data-scope-hint></small></label>` : ''}
- <div class="split"><label>Entry type<select name="kind"><option value="expense" ${amount <= 0 ? 'selected' : ''}>Expense</option><option value="income" ${amount > 0 ? 'selected' : ''}>Income</option></select></label><label>Amount<input name="amount" inputmode="decimal" type="number" min="0.01" max="1000000000000" step="0.01" required value="${amount ? esc(Math.abs(amount)) : ''}" placeholder="0.00"></label></div>
+ ${record ? `<p class="edit-context"><strong>${esc(p.description)}</strong> · ${esc(dateLabel(date, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }))}</p>` : ''}${record && !single ? `<label>Apply changes to<select name="scope"><option value="one">This date only</option><option value="future">This date and later</option><option value="all">Whole series</option></select><small data-scope-hint></small></label>` : ''}
+ <div class="split"><label>Entry type<select name="kind"><option value="expense" ${amount <= 0 ? 'selected' : ''}>Expense</option><option value="income" ${amount > 0 ? 'selected' : ''}>Income</option></select></label><label>Amount<input name="amount" inputmode="decimal" type="text" maxlength="32" autocomplete="off" required value="${record ? esc(moneyInput(Math.abs(amount))) : ''}" placeholder="0.00"></label></div>
  ${record ? `<div data-occurrence-fields><label>Paid status<select name="flag"><option value="^" ${transaction?.flag !== ';' && transaction?.flag !== '#' ? 'selected' : ''}>Not marked paid</option><option value=";" ${transaction?.flag === ';' ? 'selected' : ''}>Paid</option><option value="#" ${transaction?.flag === '#' ? 'selected' : ''}>Important</option></select></label></div>` : ''}
- <div data-series-fields><label>Description<input name="description" required maxlength="500" value="${esc(p.description || '')}" placeholder="Groceries, payday, rent…"></label><div class="split"><label>Date<input name="date" type="date" min="1000-01-01" max="9999-12-31" required value="${dateInput(date)}"></label><label>Category<input name="category" maxlength="200" value="${esc(p.category || '')}" placeholder="Optional"></label></div></div>
- <label>Note<textarea name="note" maxlength="5000" placeholder="Optional">${esc(transaction?.note || '')}</textarea></label>
+ <div data-series-fields><label>Description<input name="description" required maxlength="500" value="${esc(p.description || '')}" placeholder="Groceries, payday, rent…"></label><div class="split"><label>Date<input name="date" type="date" min="1000-01-01" max="9999-12-31" required value="${dateInput(date)}"></label><label>Category<input name="category" list="categories" maxlength="200" autocomplete="off" value="${esc(p.category || '')}" placeholder="Optional"></label></div><datalist id="categories">${categories.map((c) => `<option value="${esc(c)}"></option>`).join('')}</datalist></div>
+ <label>${record && !single ? `Note for ${esc(on)}` : 'Note'}<textarea name="note" maxlength="5000" placeholder="Optional">${esc(transaction?.note || '')}</textarea></label>
  <div data-series-fields>
- <label>Repeats<select name="repeat"><option value="once" ${repeat === 'once' ? 'selected' : ''}>One time</option><option value="repeat" ${repeat === 'repeat' ? 'selected' : ''}>Recurring</option></select></label>
+ <label>Repeats<select name="repeat"><option value="once" ${once ? 'selected' : ''}>One time</option><option value="repeat" ${once ? '' : 'selected'}>Recurring</option></select></label>
  <fieldset class="recurrence-fields" data-recurrence><legend>Schedule</legend>
  <div class="split"><label>Every<input name="frequency" type="number" inputmode="numeric" min="1" max="100000" value="${p.frequency || 1}" required></label><label>Period<select name="freq_type">${[
    ['d', 'Days'],
@@ -1141,20 +1210,17 @@ function paymentForm(record, transaction, date) {
    [48, 'After a count'],
    [64, 'When loan is paid']
  ]
-   .map(
-     ([value, label]) =>
-       `<option value="${value}" ${value === (p.flags ? p.flags & 240 : 16) ? 'selected' : ''}>${label}</option>`
-   )
+   .map(([value, label]) => `<option value="${value}" ${value === ends ? 'selected' : ''}>${label}</option>`)
    .join(
      ''
-   )}</select></label><div class="split"><label>End date<input name="end_date" type="date" min="1000-01-01" max="9999-12-31" required value="${dateInput(p.end_date || date)}"></label><label>Number of payments<input name="n_pays" type="number" inputmode="numeric" min="1" max="4000000" value="${p.n_pays || 1}" required></label></div><div class="split"><label>Loan amount<input name="loan_amount" type="number" inputmode="decimal" min="0.01" max="1000000000000" step="0.01" required placeholder="0.00" value="${p.loan_amount || ''}"></label><label>Grace period (days)<input name="grace_period_days" type="number" inputmode="numeric" min="0" max="100000" value="${p.grace_period_days || 0}"></label></div>
+   )}</select></label><div class="split"><label>End date<input name="end_date" type="date" min="1000-01-01" max="9999-12-31" required value="${dateInput(ends === 32 ? p.end_date : date)}"></label><label>Number of payments<input name="n_pays" type="number" inputmode="numeric" min="1" max="4000000" value="${ends === 48 ? p.n_pays : count}" required><small>${once ? '' : 'Counted from the first one.'}</small></label></div><div class="split"><label>Loan amount<input name="loan_amount" type="text" inputmode="decimal" maxlength="32" autocomplete="off" required placeholder="0.00" value="${p.loan_amount ? esc(moneyInput(p.loan_amount)) : ''}"></label><label>Grace period (days)<input name="grace_period_days" type="number" inputmode="numeric" min="0" max="100000" value="${p.grace_period_days || 0}"></label></div>
  </fieldset><details><summary>More entry options</summary>
  ${[
    [1, 'Move payments off weekends'],
    [2, 'Tentative estimate'],
    [4, 'Pay early'],
    [8, 'Reminder'],
-   [256, 'Sticky payment']
+   [256, 'Carry changed amounts forward']
  ]
    .map(
      ([bit, label]) =>
@@ -1162,16 +1228,40 @@ function paymentForm(record, transaction, date) {
    )
    .join(
      ''
-   )}<label class="check"><input name="disabled" type="checkbox" ${p.disabled ? 'checked' : ''}>Disable series</label>
+   )}<label class="check"><input name="disabled" type="checkbox" ${p.disabled ? 'checked' : ''}>${single || !record ? 'Leave out of the balance' : 'Disable series'}</label>
  </details></div>
  ${record ? '<div class="warning-box" data-date-preview role="status" hidden></div>' : ''}${footer(record ? 'Save changes on this device' : 'Add entry on this device')}</form>`;
 }
-// A trial save on the current budget: nothing is kept, and an edit the engine refuses shows its message on the form.
-function datePreview(command, scope, date, original) {
+const firstDate = 10000101,
+  lastDate = 99991231,
+  near = (date, days) =>
+    date <= 10010101 && days < 0
+      ? firstDate
+      : date >= 99981231 && days > 0
+        ? lastDate
+        : offsetDate(date, days);
+// True when a record shows a single entry in all. A one-time record can also hold added or moved dates.
+function isSingle({ id, payment }) {
+  if (!isOneTime(payment)) return false;
+  const all = [payment.start_date, ...(payment.opt || []).map((o) => o.date)],
+    from = near(Math.min(...all), -7),
+    to = near(Math.max(...all), 7);
+  return paymentDates(state.value.working, [id], from, to, engine, today()).length === 1;
+}
+// How many payments the schedule itself has made up to a date, skipped and changed ones included.
+function paymentsThrough({ id, payment }, date) {
+  if (isOneTime(payment)) return 12;
   const working = state.value.working,
-    when = command.payment.start_date,
-    end = Math.min(99991231, offsetDate(Math.max(date, when), 800)),
-    from = Math.min(original.start_date, when),
+    regular = {
+      ...working,
+      payments: working.payments.map((r) => (r.id === id ? { ...r, payment: { ...r.payment, opt: [] } } : r))
+    };
+  const from = near(payment.start_date, -7);
+  return from > date ? 1 : Math.max(1, paymentDates(regular, [id], from, date, engine, today()).length);
+}
+// A trial save on the current budget: nothing is kept, and an edit the engine refuses shows its message on the form.
+function trialSave(command) {
+  const working = state.value.working,
     trial = engine({
       action: 'apply',
       snapshot: working,
@@ -1179,14 +1269,23 @@ function datePreview(command, scope, date, original) {
       command,
       operationId: crypto.randomUUID()
     }),
-    later = trial.payments.find((p) => !working.payments.some((q) => q.id === p.id))?.id;
+    added = trial.payments.find((p) => !working.payments.some((q) => q.id === p.id))?.id;
+  return { trial, added };
+}
+function datePreview(command, scope, date, original) {
+  const when = command.payment.start_date,
+    end = near(Math.max(date, when), 800),
+    from = near(Math.min(original.start_date, when), -7),
+    { trial, added } = trialSave(command),
+    off = Boolean(command.payment.disabled);
   return dateMovePreview({
     scope,
-    before: paymentDates(working, [command.id], from, end, engine, today()),
-    after: paymentDates(trial, [command.id, later], from, end, engine, today()),
+    before: paymentDates(state.value.working, [command.id], from, end, engine, today()),
+    after: paymentDates(trial, [command.id, added], from, end, engine, today()),
     when,
     date,
-    label: (n) => dateLabel(n, { month: 'short', day: 'numeric', year: 'numeric' })
+    label: (n) => dateLabel(n, { month: 'short', day: 'numeric', year: 'numeric' }),
+    switched: off === Boolean(original.disabled) ? null : off ? 'off' : 'on'
   });
 }
 function editEntry(id, date) {
@@ -1194,23 +1293,37 @@ function editEntry(id, date) {
   if (id && !record) throw Error('This entry is no longer available.');
   const transaction = id ? forecast(date, date).days[0]?.transactions.find((t) => t.id === id) : null,
     original = record?.payment,
-    shown = transaction?.amount ?? original?.amount;
+    shown = transaction?.amount ?? original?.amount,
+    single = Boolean(record && isSingle(record));
   let confirmed = null,
     typed = false;
+  const initial = new Map();
+  // The fields a scope saves. The rest may differ without being part of the save.
+  const saved = (form) =>
+    form.elements.namedItem('scope')?.value === 'one'
+      ? ['kind', 'amount', 'note', 'flag']
+      : Array.from(form.elements, (field) => field.name).filter(
+          (name) => name && name !== 'scope' && (single || name !== 'flag')
+        );
   modal(
     record ? 'Edit entry' : 'Add an entry',
-    paymentForm(record, transaction, date),
+    paymentForm(record, transaction, date, { single, count: record ? paymentsThrough(record, date) : 12 }),
     async (data, form) => {
-      const amount = Number(data.get('amount')) * (data.get('kind') === 'expense' ? -1 : 1),
+      const entered = parseMoney(data.get('amount'), { typed: typed || !record }),
         scope = data.get('scope');
-      if (!Number.isFinite(amount) || amount === 0) throw Error('Enter an amount greater than zero.');
+      if (entered === 0 && (typed || !record)) throw Error('Enter an amount greater than zero.');
+      if (record && !typed && saved(form).every((name) => formValues(form, [name]) === initial.get(name))) {
+        sheet.close();
+        notify('Nothing was changed.');
+        return;
+      }
       if (record && scope === 'one') {
         await applyCommand(
           {
             type: 'transaction',
             id,
             date,
-            amount,
+            amount: entered * (data.get('kind') === 'expense' ? -1 : 1),
             note: data.get('note').trim(),
             flag: data.get('flag'),
             scope: 'one'
@@ -1219,13 +1332,18 @@ function editEntry(id, date) {
         );
         return;
       }
-      const command = paymentCommand(data, { id: record?.id, original, shown, date, typed }),
-        single = (payment) => (payment.flags & 240) === 48 && payment.n_pays === 1;
+      if (!data.get('description').trim()) throw Error('Enter a description.');
+      const command = paymentCommand(data, { id: record?.id, original, shown, date, typed, single }),
+        when = dateNumber(data.get('date'));
+      settleDates(command, date, when, (trial) => {
+        const { trial: result, added } = trialSave(trial);
+        return paymentDates(result, [added ?? trial.id], near(when, -45), near(when, 45), engine, today());
+      });
       // As on Windows, a change that rewrites other dates needs a second, informed Apply.
       if (
         record &&
-        dateNumber(data.get('date')) !== date &&
-        !(single(original) && single(command.payment)) &&
+        !single &&
+        changesSchedule(original, command.payment) &&
         confirmed !== JSON.stringify(command)
       ) {
         const text = datePreview(command, scope, date, original);
@@ -1240,12 +1358,16 @@ function editEntry(id, date) {
           return;
         }
       }
-      await applyCommand(command, record ? 'Recurring entry edited' : 'Entry added');
+      await applyCommand(
+        command,
+        record ? (single ? 'Entry edited' : 'Recurring entry edited') : 'Entry added'
+      );
     }
   );
   const form = sheet.querySelector('form'),
     saveLabel = form.querySelector('[type=submit]').textContent;
   bindEditorScope(form);
+  for (const { name } of form.elements) if (name) initial.set(name, formValues(form, [name]));
   form.elements.namedItem('amount').addEventListener('input', () => {
     typed = true;
   });
@@ -1257,6 +1379,7 @@ function editEntry(id, date) {
       form.querySelector('[type=submit]').textContent = saveLabel;
     }
   });
+  if (!record) form.elements.namedItem('amount').focus({ preventScroll: true });
 }
 function entryDetails(id, date) {
   const record = state.value.working.payments.find((p) => p.id === id),
@@ -1264,17 +1387,14 @@ function entryDetails(id, date) {
   if (!record || !transaction) throw Error('This occurrence is no longer available.');
   modal(
     transaction.description,
-    `<div class="row"><span class="lead">${esc(dateLabel(date, { weekday: 'long', month: 'long', day: 'numeric' }))}</span><strong class="${transaction.amount >= 0 ? 'income' : ''}">${esc(money(transaction.amount))}</strong></div><p class="lead">${esc(transaction.note || record.payment.category || 'No note')}</p><div class="stack">${button(transaction.flag === ';' ? 'Mark unpaid' : 'Mark paid', 'paid', 'primary wide', `data-id="${esc(id)}" data-date="${date}"`)}${button('Edit entry', 'edit', 'secondary wide', `data-id="${esc(id)}" data-date="${date}"`)}${button('Move this occurrence', 'move', 'secondary wide', `data-id="${esc(id)}" data-date="${date}"`)}${button((record.payment.flags & 240) === 48 && record.payment.n_pays === 1 ? 'Delete entry' : 'Delete occurrence or series', 'delete', 'quiet-button danger', `data-id="${esc(id)}" data-date="${date}"`)}</div><p class="help">${record.payment.flags & 2 ? 'Tentative estimate. ' : ''}${(record.payment.flags & 240) === 64 ? 'Loan payoff is calculated by the engine. ' : ''}Changes remain local until the service acknowledges them.</p>`
+    `<div class="row"><span class="lead">${esc(dateLabel(date, { weekday: 'long', month: 'long', day: 'numeric' }))}</span><strong class="${transaction.amount >= 0 ? 'income' : ''}">${esc(money(transaction.amount))}</strong></div><p class="lead">${esc(transaction.note || record.payment.category || 'No note')}</p><div class="stack">${button(transaction.flag === ';' ? 'Mark unpaid' : 'Mark paid', 'paid', 'primary wide', `data-id="${esc(id)}" data-date="${date}"`)}${button('Edit entry', 'edit', 'secondary wide', `data-id="${esc(id)}" data-date="${date}"`)}${button('Move this occurrence', 'move', 'secondary wide', `data-id="${esc(id)}" data-date="${date}"`)}${button(isSingle(record) ? 'Delete entry' : 'Delete occurrence or series', 'delete', 'quiet-button danger', `data-id="${esc(id)}" data-date="${date}"`)}</div><p class="help">${record.payment.flags & 2 ? 'Tentative estimate. ' : ''}${(record.payment.flags & 240) === 64 ? 'Loan payoff is calculated by the engine. ' : ''}Changes remain local until the service acknowledges them.</p>`
   );
 }
 function deleteEntry(id, date) {
-  const payment = state.value.working.payments.find((p) => p.id === id)?.payment;
-  if (
-    payment &&
-    (payment.flags & 240) === 48 &&
-    payment.n_pays === 1 &&
-    !payment.opt.some((o) => !o.deleted && o.date !== date)
-  ) {
+  const record = state.value.working.payments.find((p) => p.id === id);
+  if (!record) throw Error('This entry is no longer available.');
+  const { payment } = record;
+  if (isSingle(record)) {
     modal(
       'Delete entry',
       `<form><p class="lead">Delete ${esc(payment.description)} on ${esc(dateLabel(date))}? You can undo this from Activity.</p>${footer('Delete on this device')}</form>`,
@@ -1284,11 +1404,19 @@ function deleteEntry(id, date) {
   }
   modal(
     'Delete entry',
-    `<form><p class="lead">Choose which part of this recurring entry to remove. Removing the whole series also changes your past balances.</p><label>Remove<select name="scope"><option value="one">Only ${esc(dateLabel(date))}</option><option value="all">Whole series</option></select></label>${footer('Delete on this device')}</form>`,
+    `<form><p class="lead">Choose which part of ${esc(payment.description)} to remove. Removing the whole series also changes your past balances.</p><label>Remove<select name="scope"><option value="one">Only ${esc(dateLabel(date))}</option><option value="future">${esc(dateLabel(date))} and later</option><option value="all">Whole series</option></select></label>${footer('Delete on this device')}</form>`,
     async (data) => {
-      const command = { type: 'delete', id };
-      if (data.get('scope') === 'one') command.date = date;
-      await applyCommand(command, 'Entry deleted');
+      const scope = data.get('scope'),
+        from = near(Math.min(payment.start_date, ...(payment.opt || []).map((o) => o.date)), -7),
+        before = near(date, -1);
+      // Ending keeps every earlier payment. Without any there is nothing to keep, so the entry goes.
+      if (
+        scope === 'future' &&
+        from < date &&
+        paymentDates(state.value.working, [id], from, before, engine, today()).length
+      )
+        await applyCommand({ type: 'end', id, date: before }, 'Entry ended');
+      else await applyCommand({ type: 'delete', id, ...(scope === 'one' && { date }) }, 'Entry deleted');
     }
   );
 }
@@ -1297,11 +1425,11 @@ function moveEntry(id, date) {
   modal(
     'Move this occurrence',
     `<form data-draft><label>Move to<input name="date" type="date" min="1000-01-01" max="9999-12-31" required value="${dateInput(date)}"></label><p class="help">Its amount, paid flag, note and highlight move together.</p>${footer('Move occurrence')}</form>`,
-    (data) =>
-      applyCommand(
-        { type: 'move', id, from: date, to: dateNumber(data.get('date')), amount: transaction.amount },
-        'Entry moved'
-      )
+    (data) => {
+      const to = dateNumber(data.get('date'));
+      if (to === date) throw Error('Choose a different date.');
+      return applyCommand({ type: 'move', id, from: date, to, amount: transaction.amount }, 'Entry moved');
+    }
   );
 }
 function balanceDialog() {
@@ -1311,12 +1439,12 @@ function balanceDialog() {
     set = existing !== null;
   modal(
     set ? 'Change balance' : 'Set balance',
-    `<form data-draft><p class="lead">Use the amount from your bank. Later days build from this figure.</p><label>Balance on ${esc(dateLabel(date))}<input name="amount" type="number" step="${set && Math.round(existing * 100) / 100 !== existing ? 'any' : '0.01'}" inputmode="decimal" required placeholder="0.00" value="${set ? esc(existing) : ''}"></label>${footer()}${set ? button('Remove this balance', 'remove-balance', 'quiet-button danger', `type="button" data-date="${date}"`) : ''}</form>`,
+    `<form data-draft><p class="lead">Use the amount from your bank. Later days build from this figure.</p><label>Balance on ${esc(dateLabel(date))}<input name="amount" type="text" inputmode="decimal" maxlength="32" autocomplete="off" required placeholder="0.00" value="${set ? esc(moneyInput(existing)) : ''}"></label>${footer()}${set ? button('Remove this balance', 'remove-balance', 'quiet-button danger', `type="button" data-date="${date}"`) : ''}</form>`,
     async (data) => {
       const command = balanceCommand(date, data.get('amount'), existing);
       if (!command) {
         sheet.close();
-        notify('Balance not changed.');
+        notify('Nothing was changed.');
         return;
       }
       await applyCommand(command, 'Balance updated');
@@ -1329,8 +1457,13 @@ function dayNote() {
   modal(
     'A note for this day',
     `<form data-draft><label>${esc(dateLabel(date))}<textarea name="note" maxlength="10000">${esc(note || '')}</textarea></label>${footer()}</form>`,
-    (data) =>
-      applyCommand({ type: 'day_note', date, note: data.get('note').trim() || null }, 'Day note updated')
+    async (data) => {
+      const text = data.get('note').trim();
+      if (text === (note || '').trim()) {
+        sheet.close();
+        notify('Nothing was changed.');
+      } else await applyCommand({ type: 'day_note', date, note: text || null }, 'Day note updated');
+    }
   );
 }
 async function download(filename, value, type = 'application/json') {
@@ -1492,7 +1625,12 @@ function restoreDialog() {
       if (!context.current()) return;
       const file = data.get('backup');
       if (file.size > 16 * 1024 * 1024) throw Error('Backup is too large.');
-      const saved = JSON.parse(await file.text());
+      let saved;
+      try {
+        saved = JSON.parse(await file.text());
+      } catch {
+        throw Error('This file is not an encrypted household backup.');
+      }
       if (!context.current()) return;
       const decoded = await readBackup(saved, context.key, context.id);
       if (!context.current()) return;
@@ -1657,10 +1795,21 @@ async function loadMembers() {
       if (error.status !== 404) throw error;
       hasPasscode = false;
     }
+    let waiting = [];
+    if (budget.role === 'owner')
+      try {
+        waiting = (await api(`/budgets/${context.id}/invites`)).invites || [];
+      } catch (error) {
+        // An older service does not list invitations.
+        if (error.status !== 404) throw error;
+      }
     if (!current()) return;
     members = result.members;
     passcodeSet = hasPasscode;
+    invites = waiting;
     render();
+    // Settings then still says who shares the household, and whether it has a passcode, when offline.
+    await db.put(`household:${context.accountId}:${context.id}`, { members, passcodeSet });
   } catch (error) {
     if (current()) throw error;
   }
@@ -1812,6 +1961,25 @@ async function finishSignOut() {
     }
   }
 }
+const pages = ['today', 'calendar', 'activity', 'settings'];
+// Each tab is a step the phone's Back button can undo, instead of leaving the app.
+function go(next) {
+  if (page !== next) window.history.pushState({ page: next }, '');
+  page = next;
+  render();
+}
+async function loadPage() {
+  if (isOffline()) return;
+  if (page === 'activity') await loadActivity();
+  if (page === 'settings') await loadMembers();
+}
+window.addEventListener('popstate', (event) => {
+  if (!state || transitioning) return;
+  if (sheet.open && !sheet.dirtyDraft?.()) sheet.close();
+  page = pages.includes(event.state?.page) ? event.state.page : 'today';
+  render();
+  loadPage().catch(fail);
+});
 const actions = {
   unlock: () => requestKey(budget?.id || budgets[0].id),
   'auth-login': () => {
@@ -1829,29 +1997,20 @@ const actions = {
     authError = '';
     authView();
   },
-  today: () => {
-    page = 'today';
-    render();
+  today: () => go('today'),
+  calendar: () => go('calendar'),
+  activity: () => {
+    go('activity');
+    return loadPage();
   },
-  calendar: () => {
-    page = 'calendar';
-    render();
-  },
-  activity: async () => {
-    page = 'activity';
-    render();
-    if (!isOffline()) await loadActivity();
-  },
-  settings: async () => {
-    page = 'settings';
-    render();
-    if (!isOffline()) await loadMembers();
+  settings: () => {
+    go('settings');
+    return loadPage();
   },
   add: () => editEntry(null, page === 'calendar' ? selectedDate || today() : today()),
   'forecast-day': (element) => {
     selectedDate = Number(element.dataset.date);
-    page = 'calendar';
-    render();
+    go('calendar');
     document.querySelector('#selected-day')?.focus();
   },
   'month-step': (element) => {
@@ -1965,7 +2124,9 @@ const actions = {
   },
   'cancel-invite': async (element) => {
     await api(`/budgets/${budget.id}/invites/${encodeURIComponent(element.dataset.id)}`, {}, 'DELETE');
-    sheet.close();
+    invites = invites.filter((i) => i.id !== element.dataset.id);
+    if (sheet.open) sheet.close();
+    render();
     notify('Invitation cancelled.');
   },
   reauth: () =>
@@ -1978,8 +2139,17 @@ const actions = {
         checkedAccount(result.user, account.username, account.id);
         if (user !== account) return;
         sheet.close();
-        if (state) await synchronize();
-        else await loadHousehold();
+        syncError = '';
+        signInNeeded = false;
+        syncRetryAt = 0;
+        if (!state) {
+          await loadHousehold();
+          return;
+        }
+        render();
+        await synchronize();
+        if (page === 'settings') await loadMembers();
+        if (page === 'activity') await loadActivity();
       }
     ),
   install: async () => {
@@ -2007,6 +2177,7 @@ document.addEventListener('click', async (event) => {
   if (!element) return;
   const action = actions[element.dataset.action];
   if (!action) return;
+  if (root.contains(element)) actionTrigger = element;
   element.disabled = true;
   actionsRunning++;
   showUpdate();
@@ -2026,8 +2197,12 @@ window.addEventListener('beforeinstallprompt', (event) => {
   if (page === 'settings') render();
 });
 function refreshToday() {
-  if (writerLease && !transitioning && state && budget && !sheet.open && lastRenderedToday !== today())
+  const now = today();
+  if (writerLease && !transitioning && state && budget && !sheet.open && lastRenderedToday !== now) {
+    // Someone looking at today stays on today after midnight.
+    if (selectedDate === lastRenderedToday) selectedDate = now;
     render();
+  }
 }
 function tick() {
   if (document.visibilityState === 'visible') {
@@ -2050,6 +2225,8 @@ window.addEventListener('offline', () => {
 });
 document.addEventListener('visibilitychange', () => {
   syncRetryAt = 0;
+  // A tab paused by another one takes over once that one has been closed.
+  if (!writerLease && writerPaused && document.visibilityState === 'visible') void startWithWriterLock();
   tick();
 });
 sheet.addEventListener('close', () => {
@@ -2104,13 +2281,15 @@ async function boot() {
   }
 }
 let writerLease,
+  writerPaused = false,
   writerStarting = false;
 async function startWithWriterLock() {
   if (writerLease || writerStarting) return;
   writerStarting = true;
   try {
     writerLease = await claimWriterLock();
-    if (!writerLease) {
+    writerPaused = !writerLease;
+    if (writerPaused) {
       root.innerHTML =
         '<main class="auth-shell"><h1>Budget Calendar is open in another tab.</h1><p class="lead">This tab is paused to protect pending changes saved by the active tab. Close the other Budget Calendar tab before continuing here.</p><button class="primary" id="retry-lock">Retry opening this tab</button></main>';
       document.querySelector('#retry-lock').onclick = startWithWriterLock;
