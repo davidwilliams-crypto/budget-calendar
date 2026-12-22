@@ -140,6 +140,14 @@ export function undoStatus(value, id) {
     return 'newer';
   return matches(value.working, record.changes) ? 'ready' : 'changed';
 }
+function dropPending(s) {
+  const commands = s.pending.flatMap((p) => p.commands),
+    dropped = new Set(commands.map((c) => c.operationId)),
+    freed = new Set(commands.map((c) => c.undo?.id));
+  s.undo = s.undo.filter((r) => !dropped.has(r.id));
+  for (const r of s.undo) if (freed.has(r.id)) r.undone = false;
+  s.pending = [];
+}
 // All observable state changes follow a completed durable write.
 export class SyncState {
   constructor(input, save) {
@@ -230,6 +238,8 @@ export class SyncState {
       first.request = {
         operationId: first.operationId,
         expectedRevision: s.revision,
+        // Which contents this edit was made on, as a restored server can reuse a revision number.
+        ...(s.updatedAt && { expectedUpdatedAt: s.updatedAt }),
         payload: await seal(first.snapshot, s.revision + 1),
         summary: first.summary
       };
@@ -256,9 +266,22 @@ export class SyncState {
       return accepted.operationId;
     });
   }
-  receive(remote) {
+  // `known` is the revision this phone held when it asked. A reply behind it, or with other contents under
+  // the same number, means the service was restored from a backup: both versions are kept for review.
+  receive(remote, known) {
     return this.transaction((s) => {
-      if (remote.revision === s.revision && canonical(remote.snapshot) !== canonical(s.baseline))
+      const matches =
+        remote.revision === s.revision && canonical(remote.snapshot) === canonical(s.baseline);
+      if (matches && remote.updatedAt && remote.updatedAt !== s.updatedAt && !s.conflict) {
+        s.updatedAt = remote.updatedAt;
+        if (s.pending.length) s.pending[0].request = null;
+        return;
+      }
+      if (known === s.revision && !matches && remote.revision <= s.revision) {
+        s.conflict = { ...structuredClone(remote), rewound: true };
+        return;
+      }
+      if (remote.revision === s.revision && !matches)
         throw Error(
           'The service returned different contents for this revision. Your local work is unchanged.'
         );
@@ -273,23 +296,48 @@ export class SyncState {
       s.updatedAt = remote.updatedAt;
     });
   }
+  // Give up the edits that were never accepted, such as one the service refuses, and keep syncing.
+  abandon() {
+    return this.transaction((s) => {
+      if (s.conflict) throw Error('Review the conflicting version first.');
+      dropPending(s);
+      s.working = s.baseline;
+    });
+  }
+  // After a restored server, put this phone's newer version back for everyone.
+  keepLocal(operationId = crypto.randomUUID()) {
+    return this.transaction((s) => {
+      if (!s.conflict?.rewound) throw Error('No conflict to review.');
+      const snapshot = s.working;
+      s.revision = s.conflict.revision;
+      s.baseline = s.conflict.snapshot;
+      s.updatedAt = s.conflict.updatedAt;
+      s.conflict = null;
+      s.pending = [
+        {
+          operationId,
+          snapshot: structuredClone(snapshot),
+          commands: [{ replaceSnapshot: snapshot }],
+          summary: 'Newer version restored from a phone',
+          request: null
+        }
+      ];
+    });
+  }
   discard() {
     return this.transaction((s) => {
       if (!s.conflict) throw Error('No conflict to review.');
-      const commands = s.pending.flatMap((p) => p.commands),
-        dropped = new Set(commands.map((c) => c.operationId)),
-        freed = new Set(commands.map((c) => c.undo?.id));
-      s.undo = s.undo.filter((r) => !dropped.has(r.id));
-      for (const r of s.undo) if (freed.has(r.id)) r.undone = false;
+      dropPending(s);
       s.revision = s.conflict.revision;
       s.baseline = s.conflict.snapshot;
       s.working = s.conflict.snapshot;
       s.updatedAt = s.conflict.updatedAt;
-      s.pending = [];
       s.conflict = null;
     });
   }
-  reapply(apply, operationId = crypto.randomUUID()) {
+  // An edit that no longer applies stops the review with the list of such edits in `failed`. With `skip`
+  // they are left out, so one of them cannot hold back all the others.
+  reapply(apply, operationId = crypto.randomUUID(), { skip = false } = {}) {
     return this.transaction(async (s) => {
       if (!s.conflict) throw Error('No conflict to review.');
       const previous = s.conflict,
@@ -297,6 +345,9 @@ export class SyncState {
       const commands = [],
         checked = new Set(),
         skipped = [],
+        failed = [],
+        summaries = new Map(s.pending.flatMap((p) => p.commands.map((c) => [c, p.summary]))),
+        named = new Map([...s.baseline.payments, ...s.working.payments].map((r) => [r.id, r.payment])),
         rebased = new Map();
       const undoIds = new Set(entries.flatMap((c) => (c.undo ? [c.undo.id] : [])));
       let snapshot = structuredClone(previous.snapshot);
@@ -304,7 +355,18 @@ export class SyncState {
         const guard = entry.undo;
         if (!guard) {
           const before = snapshot;
-          snapshot = await apply(snapshot, entry);
+          try {
+            snapshot = await apply(snapshot, entry);
+          } catch (error) {
+            if (error.fatal) throw error;
+            failed.push({
+              operationId: entry.operationId,
+              summary: summaries.get(entry),
+              name: entry.command?.payment?.description ?? named.get(entry.command?.id)?.description ?? '',
+              reason: error.message
+            });
+            continue;
+          }
           const edit = s.undo.find((r) => r.id === entry.operationId);
           if (edit || undoIds.has(entry.operationId)) {
             // An undo must restore the version we just edited, including the partner's
@@ -340,7 +402,10 @@ export class SyncState {
         }
         if (changes && !restored(snapshot, changes)) throw Error(undoMessages.failed);
       }
-      s.undo = s.undo.filter((r) => r.changes.length);
+      if (failed.length && !skip)
+        throw Object.assign(Error(failed[0].reason), { failed });
+      const left = new Set(failed.map((f) => f.operationId));
+      s.undo = s.undo.filter((r) => r.changes.length && !left.has(r.id));
       s.revision = previous.revision;
       s.baseline = previous.snapshot;
       s.updatedAt = previous.updatedAt;
@@ -349,7 +414,7 @@ export class SyncState {
         ? [{ operationId, snapshot, commands, summary: 'Reviewed and reapplied local edits', request: null }]
         : [];
       s.conflict = null;
-      return { skipped };
+      return { skipped, failed };
     });
   }
 }

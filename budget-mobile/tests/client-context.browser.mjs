@@ -261,8 +261,9 @@ try {
   await page.getByRole('button', { name: 'Add entry on this device' }).click();
   assert.equal((await (await rejected).json()).error.code, 'account_changed');
   assert.equal((await request(`/budgets/${bid}`, undefined, owner.token)).revision, head.revision);
-  await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('button', { name: 'Sign in again', exact: true }).click();
+  // The notice says whose sign-in is missing and offers it on the spot.
+  await page.locator('.error-box', { hasText: `Sign in as ${guest.user.username} again` }).waitFor();
+  await page.locator('.error-box').getByRole('button', { name: 'Sign in again', exact: true }).click();
   await page.locator('#sheet input[name=password]').fill(password);
   const retry = page.waitForResponse((r) => r.url().endsWith('/commits') && r.ok());
   await page.getByRole('button', { name: 'Sign in & retry sync' }).click();

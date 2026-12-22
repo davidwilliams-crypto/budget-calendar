@@ -1,9 +1,10 @@
 export class ApiError extends Error {
-  constructor(status, data) {
+  constructor(status, data, retryAfter) {
     super(data?.error?.message || `The service answered with an error (${status}). Try again shortly.`);
     this.status = status;
     this.code = data?.error?.code;
     this.current = data?.current;
+    this.retryAfter = Number(retryAfter) || 0; // seconds
   }
 }
 export class OfflineError extends Error {
@@ -11,10 +12,19 @@ export class OfflineError extends Error {
     super('You are offline. Reconnect and try again.');
   }
 }
+// Something answered, but not the service: a hotel sign-in page, or a proxy's own page.
+export class UnreadableError extends Error {
+  constructor() {
+    super('The service returned an unreadable response. Your pending edits remain on this device.');
+  }
+}
 // The service cannot answer right now (offline, overloaded, restarting or behind a failing proxy). Saved work still opens.
+// 507 is an answer: the service is running and has no room for this.
 export const isUnavailable = (error) =>
   error instanceof OfflineError ||
-  (error instanceof ApiError && (error.status === 429 || error.status >= 500));
+  error instanceof UnreadableError ||
+  (error instanceof ApiError &&
+    (error.status === 429 || (error.status >= 500 && error.status !== 507)));
 // False once a request cannot reach the service, even if the phone believes it has a connection. Any reply sets it back.
 export const connection = { reachable: true };
 export const isOffline = () => navigator.onLine === false || !connection.reachable;
@@ -102,9 +112,10 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
       throw new OfflineError();
     }
     // An error page from a proxy in front of the service is not JSON; its status still says what happened.
-    if (!response.ok) throw new ApiError(response.status);
-    throw Error('The service returned an unreadable response. Your pending edits remain on this device.');
+    const wait = response.headers.get('Retry-After');
+    if (!response.ok) throw new ApiError(response.status, undefined, wait);
+    throw new UnreadableError();
   }
-  if (!response.ok) throw new ApiError(response.status, data);
+  if (!response.ok) throw new ApiError(response.status, data, response.headers.get('Retry-After'));
   return data;
 }

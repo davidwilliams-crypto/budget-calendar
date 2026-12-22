@@ -2508,7 +2508,7 @@ impl App {
             PendingAction::Close => { self.allow_close = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
             PendingAction::New(path) => self.create_budget(&path),
             PendingAction::CloseBudget => self.close_budget(),
-            PendingAction::Shared(document) => self.activate_shared(*document),
+            PendingAction::Shared(document) => self.open_requested_shared(*document),
             PendingAction::Restore { budget, backup } => self.restore_unchecked(budget, &backup),
             PendingAction::CloseEditor => {}
         }

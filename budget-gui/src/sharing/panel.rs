@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct ConflictPreview {
     id: String,
     revision: u64,
+    updated_at: String,
     snapshot: Result<budget_core::sharing::Snapshot, String>,
     complete: Option<Vec<String>>,
 }
@@ -15,13 +16,14 @@ impl ConflictPreview {
         Self {
             id: remote.id.clone(),
             revision: remote.revision,
+            updated_at: remote.updated_at.clone(),
             snapshot: client::unlock(remote, key),
             complete: None,
         }
     }
 
     fn matches(&self, remote: &Remote) -> bool {
-        self.id == remote.id && self.revision == remote.revision
+        self.id == remote.id && self.revision == remote.revision && self.updated_at == remote.updated_at
     }
 
     fn complete(&mut self, local: &budget_core::sharing::Snapshot) -> Option<&[String]> {
@@ -52,6 +54,23 @@ impl ConflictPreview {
         }
         self.complete.as_deref()
     }
+}
+
+/// "Discard these changes?" with its two answers. What is discarded can be brought back afterwards.
+fn discard_question(ui: &mut egui::Ui, count: usize, consequence: &str, t: &theme::Tokens) -> Option<&'static str> {
+    let changes = changes_text(count);
+    let mut command = None;
+    ui.label(egui::RichText::new(format!("Discard {changes}?")).text_style(ts(SEMI)));
+    ui.label(format!("{consequence} A protected copy stays on this device, and you can get your changes back here."));
+    ui.horizontal_wrapped(|ui| {
+        if theme::danger_button(ui, format!("Discard {changes}"), t).clicked() {
+            command = Some("discard");
+        }
+        if theme::secondary_button(ui, if count == 0 { "Go back" } else { "Keep my changes" }, t).clicked() {
+            command = Some("keep-discard");
+        }
+    });
+    command
 }
 
 fn shared_field(ui: &mut egui::Ui, label: &str, value: &mut String, secret: bool) -> bool {
@@ -151,6 +170,10 @@ impl App {
                             }
                             if let Some(remote) = &doc.conflict {
                                 ui.separator(); ui.heading("Review both versions");
+                                let rewound = doc.rewound();
+                                if rewound {
+                                    ui.label("The service now holds an earlier or different version, as after restoring a backup. This device still has the newer one. Choose what everyone should have.");
+                                }
                                 ui.label(format!("Your device: {} payments, {} queued changes", doc.working.payments.len(), doc.pending.len()));
                                 if let Some(preview) = &mut self.sharing.preview {
                                     match &preview.snapshot {
@@ -176,27 +199,38 @@ impl App {
                                         Err(error) => { ui.colored_label(t.negative, error); }
                                     }
                                 }
-                                ui.label("Keep mine reapplies only records and settings changed on this device to the current shared version.");
+                                if rewound {
+                                    ui.label("Sending this device’s version replaces what the service holds, including anything others saved after the restore.");
+                                }
+                                if !doc.pending.is_empty() {
+                                    ui.label("Keep mine reapplies only records and settings changed on this device to the current shared version.");
+                                }
                                 if ui.button("Export local backup…").clicked() { command = Some("export"); }
                                 if let Some(count) = self.sharing.confirm_discard {
-                                    let changes = changes_text(count);
-                                    ui.label(egui::RichText::new(format!("Discard {changes}?")).text_style(ts(SEMI)));
-                                    ui.label("The current shared version will replace what is on this device. A protected copy stays on this device, and you can get your changes back here.");
-                                    ui.horizontal_wrapped(|ui| {
-                                        if theme::danger_button(ui, format!("Discard {changes}"), &t).clicked() { command = Some("discard"); }
-                                        if theme::secondary_button(ui, "Keep my changes", &t).clicked() { command = Some("keep-discard"); }
-                                    });
+                                    command = discard_question(ui, count, "The current shared version will replace what is on this device.", &t).or(command);
                                 } else {
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui.button("Keep mine (reapply my changes)").clicked() { command = Some("mine"); }
+                                        if rewound && ui.button("Send this device’s version").clicked() { command = Some("whole"); }
+                                        if !doc.pending.is_empty() && ui.button("Keep mine (reapply my changes)").clicked() { command = Some("mine"); }
                                         if ui.button("Use current shared version").clicked() { command = Some("theirs"); }
                                     });
+                                }
+                            }
+                            // A refused edit would otherwise hold back every later one for good.
+                            if doc.conflict.is_none() && !doc.pending.is_empty() && !busy && self.sharing.sync_error.is_some() {
+                                ui.separator(); ui.heading("Changes not sent yet");
+                                if let Some(count) = self.sharing.confirm_discard {
+                                    command = discard_question(ui, count, "This device goes back to the version last shared with the household.", &t).or(command);
+                                } else {
+                                    ui.label(format!("{} saved on this device. Sync tries again by itself. If the service keeps refusing, you can discard them.", changes_text(doc.pending.len())));
+                                    if ui.button("Discard unsent changes…").clicked() { command = Some("abandon"); }
                                 }
                             }
                             if !self.sharing.discarded.is_empty() {
                                 ui.separator(); ui.heading("Changes you discarded");
                                 for (index, copy) in self.sharing.discarded.iter().enumerate() {
-                                    ui.label(format!("{}, discarded {}", changes_text(copy.changes), copy.discarded_at));
+                                    let what = if copy.changes == 0 { "This device’s earlier version".into() } else { changes_text(copy.changes) };
+                                    ui.label(format!("{what}, discarded {}", copy.discarded_at));
                                     let back = ui.add_enabled(doc.conflict.is_none(), Button::new("Get these changes back"))
                                         .on_hover_text("Adds them to the current shared version as new changes.")
                                         .on_disabled_hover_text("Resolve the conflict first.");
@@ -267,9 +301,11 @@ impl App {
                                             ui.checkbox(&mut self.sharing.saved_key, "I saved the recovery key");
                                             let valid = budget_core::passcode::check_passcode(self.sharing.passcode_a.trim());
                                             let matches = self.sharing.passcode_a.trim() == self.sharing.passcode_b.trim();
+                                            let name_problem = self.sharing.name_problem();
+                                            if let Some(problem) = name_problem { ui.colored_label(t.negative, problem); }
                                             if let Err(error) = &valid { ui.label(error); }
                                             else if !matches { ui.colored_label(t.negative, "The two passcodes do not match."); }
-                                            let passcode_ready = valid.is_ok() && matches && !self.sharing.name.trim().is_empty() && !self.sharing.creation_key.is_empty();
+                                            let passcode_ready = valid.is_ok() && matches && name_problem.is_none() && !self.sharing.creation_key.is_empty();
                                             if ui.add_enabled(!busy && self.sharing.saved_key && passcode_ready && !self.has_draft(), Button::new("Share current budget (upload encrypted copy)")).clicked() {
                                                 command = Some("create");
                                             }
@@ -281,7 +317,21 @@ impl App {
                             });
                         ui.separator();
                         if ui.add_enabled(!busy, Button::new("Open cached shared budget on this device")).clicked() { command = Some("cache"); }
-                        if ui.add_enabled(!busy, Button::new("Resume pending household creation")).clicked() { command = Some("resume-create"); }
+                        if self.sharing.creation_path().exists() {
+                            ui.label("A household you started to share on this device was not confirmed by the service.");
+                            if self.sharing.confirm_drop {
+                                ui.label("Drop it? Nothing in your budget changes. If the service did create it, the recovery key you saved still opens it.");
+                                ui.horizontal_wrapped(|ui| {
+                                    if theme::danger_button(ui, "Drop pending household", &t).clicked() { command = Some("drop-create-now"); }
+                                    if theme::secondary_button(ui, "Keep it", &t).clicked() { command = Some("keep-create"); }
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.add_enabled(!busy, Button::new("Resume pending household creation")).clicked() { command = Some("resume-create"); }
+                                    if ui.add_enabled(!busy, Button::new("Drop it…")).clicked() { command = Some("drop-create"); }
+                                });
+                            }
+                        }
                         if let Some(error) = self.sharing.error.as_deref().or(self.sharing.sync_error.as_deref()) {
                             ui.separator();
                             let details = ui.colored_label(t.negative, error);
@@ -294,6 +344,7 @@ impl App {
                 if theme::secondary_button(ui, "Close", &t).clicked() || editor::dialog_escape(ctx) {
                     self.sharing.clear_inputs();
                     self.sharing.confirm_discard = None;
+                    self.sharing.confirm_drop = false;
                     self.sharing.open = false;
                     command = None;
                 }
@@ -867,7 +918,7 @@ mod tests {
             };
             let output = scroll_to(&ctx, &mut app, size, label);
             assert_eq!(visible_text(&output, "Close"), Some(close));
-            let output = scroll_to(&ctx, &mut app, size, "Resume pending household creation");
+            let output = scroll_to(&ctx, &mut app, size, "Open cached shared budget on this device");
             assert_eq!(visible_text(&output, "Close"), Some(close));
             assert!(app.sharing.open);
             drop(app);
@@ -877,9 +928,16 @@ mod tests {
 
     /// A real click on whatever button paints `label`, scrolling to it first.
     fn press(ctx: &egui::Context, app: &mut App, size: Vec2, label: &str) {
-        let output = scroll_to(ctx, app, size, label);
-        let pos = visible_text(&output, label).unwrap().center();
-        click(ctx, app, size, pos);
+        // The dialog can still be gliding when the text first comes into view. Click where it stops.
+        let mut at = visible_text(&scroll_to(ctx, app, size, label), label);
+        for _ in 0..20 {
+            let now = visible_text(&settled(ctx, app, size, 1.0), label);
+            if now == at {
+                break;
+            }
+            at = now;
+        }
+        click(ctx, app, size, at.expect(label).center());
     }
 
     #[test]
@@ -934,6 +992,69 @@ mod tests {
         let doc = app.sharing.document.as_ref().unwrap();
         assert_eq!(doc.working.notes, "Second queued fixture", "{:?}", app.sharing.error);
         assert_eq!(doc.pending.len(), 1);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_edit_and_a_waiting_household_can_both_be_dropped_from_the_dialog() {
+        let (mut app, dir) = fixture();
+        let doc = app.sharing.document.as_mut().unwrap();
+        let mut mine = doc.working.clone();
+        mine.notes = "Refused fixture edit".into();
+        doc.capture(mine).unwrap();
+        let ctx = context(&app);
+        let size = Vec2::new(900.0, 700.0);
+        let output = settled(&ctx, &mut app, size, 1.0);
+        assert!(visible_text(&output, "Discard unsent changes…").is_none(), "nothing has been refused yet");
+        app.sharing.sync_error = Some("The service refused this.".into());
+        press(&ctx, &mut app, size, "Discard unsent changes…");
+        assert_eq!(app.sharing.document.as_ref().unwrap().pending.len(), 1, "the first click only asks");
+        press(&ctx, &mut app, size, "Discard 1 unsynced change");
+        let doc = app.sharing.document.as_ref().unwrap();
+        assert!(doc.pending.is_empty() && doc.working == doc.baseline, "{:?}", app.sharing.error);
+
+        let doc = doc.clone();
+        let candidate =
+            CreationCandidate::new(doc.connection.clone(), doc.recovery_key.clone(), String::new(), doc.working).unwrap();
+        app.sharing.persist_creation(&candidate).unwrap();
+        let path = app.sharing.creation_path();
+        app.sharing.open = true;
+        press(&ctx, &mut app, size, "Drop it…");
+        assert!(path.exists(), "dropping asks first");
+        press(&ctx, &mut app, size, "Drop pending household");
+        assert!(!path.exists() && app.sharing.error.is_none(), "{:?}", app.sharing.error);
+        let output = settled(&ctx, &mut app, size, 1.0);
+        assert!(visible_text(&output, "Resume pending household creation").is_none());
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rolled_back_service_offers_to_send_this_devices_version() {
+        let (mut app, dir) = fixture();
+        let doc = app.sharing.document.as_mut().unwrap();
+        doc.revision = 5;
+        let mut backup = doc.working.clone();
+        backup.notes = "From the backup".into();
+        let mine = doc.working.notes.clone();
+        doc.conflict = Some(Remote {
+            id: backup.id.clone(),
+            name: backup.name.clone(),
+            revision: 2,
+            payload: client::seal(&backup, &doc.recovery_key, 2).unwrap(),
+            updated_at: "fixture-2".into(),
+            role: "owner".into(),
+            summary: "Fixture backup".into(),
+        });
+        let ctx = context(&app);
+        let size = Vec2::new(900.0, 700.0);
+        let output = scroll_to(&ctx, &mut app, size, "Send this device’s version");
+        assert!(visible_text(&output, "Keep mine (reapply my changes)").is_none(), "there is nothing unsent to reapply");
+        press(&ctx, &mut app, size, "Send this device’s version");
+        let doc = app.sharing.document.as_ref().unwrap();
+        assert!(doc.conflict.is_none(), "{:?}", app.sharing.error);
+        assert_eq!((doc.revision, doc.pending.len(), &doc.working.notes), (2, 1, &mine));
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }

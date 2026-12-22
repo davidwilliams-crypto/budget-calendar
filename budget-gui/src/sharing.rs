@@ -56,6 +56,12 @@ pub(crate) struct SharedUi {
     /// Sync attempts that failed in a row. Each one doubles the wait before the next, so a laptop
     /// that is offline or signed out does not retry (and re-upload a queued change) every five seconds.
     failures: u32,
+    /// How long the service asked to be left alone after its last refusal.
+    hold: Duration,
+    /// The session ended. Asking again cannot help until someone signs in or presses Sync now.
+    signed_out: bool,
+    /// "Drop the pending household" was clicked and waits for its confirmation.
+    confirm_drop: bool,
     deferred: Option<Remote>,
     staged: Option<SharedDocument>,
     preview: Option<panel::ConflictPreview>,
@@ -85,7 +91,21 @@ struct Discarded {
     changes: usize,
 }
 
+/// The three ways out of a conflict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolution {
+    /// Put this device's unsent edits on top of the shared version.
+    Reapply,
+    /// Send this device's whole version, for a service that went back to an earlier one.
+    KeepWhole,
+    UseShared,
+}
+
 fn changes_text(count: usize) -> String {
+    if count == 0 {
+        // Nothing was unsent: the service had gone back, and this device's newer version was set aside.
+        return "this device’s version".into();
+    }
     format!("{count} unsynced change{}", if count == 1 { "" } else { "s" })
 }
 
@@ -252,6 +272,9 @@ impl Default for SharedUi {
             job: None,
             last_poll: Instant::now(),
             failures: 0,
+            hold: Duration::ZERO,
+            signed_out: false,
+            confirm_drop: false,
             deferred: None,
             staged: None,
             preview: None,
@@ -388,7 +411,8 @@ impl SharedUi {
         self.unlock_use_key = false;
         self.document = None;
         self.job = None;
-        self.failures = 0;
+        self.resume_polling();
+        self.confirm_drop = false;
         self.deferred = None;
         self.staged = None;
         self.preview = None;
@@ -441,9 +465,28 @@ impl SharedUi {
         let sibling = self.cache.with_file_name(format!("shared-{id}.enc"));
         client::save_device_copies(&[&sibling, &self.cache], document)
     }
-    /// How long to wait between sync attempts: five seconds, doubled for each failure in a row.
+    /// How long to wait between sync attempts: five seconds, doubled for each failure in a row, or
+    /// longer when the service asked for it.
     fn poll_interval(&self) -> Duration {
-        (POLL_INTERVAL * 2u32.pow(self.failures.min(3))).min(POLL_INTERVAL_MAX)
+        (POLL_INTERVAL * 2u32.pow(self.failures.min(3)))
+            .min(POLL_INTERVAL_MAX)
+            .max(self.hold)
+    }
+    fn resume_polling(&mut self) {
+        self.failures = 0;
+        self.hold = Duration::ZERO;
+        self.signed_out = false;
+    }
+    /// What stops a household from being created under this name. The service allows 100 characters.
+    fn name_problem(&self) -> Option<&'static str> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            Some("Enter a household name.")
+        } else if name.encode_utf16().count() > 100 {
+            Some("The household name can have up to 100 characters.")
+        } else {
+            None
+        }
     }
     fn creation_path(&self) -> PathBuf {
         self.cache.with_file_name("shared-creation.enc")
@@ -474,7 +517,7 @@ impl SharedUi {
             id: id.clone(),
             discarded_at: now.strftime("%Y-%m-%d %H:%M").to_string(),
             changes: document.pending.len(),
-            baseline: document.baseline.clone(),
+            baseline: document.discard_base()?,
             local: document.working.clone(),
         };
         let path = self.cache.with_file_name(format!(
@@ -601,12 +644,36 @@ impl App {
             }
         }
     }
-    pub(super) fn request_shared(&mut self, mut doc: SharedDocument, ctx: &egui::Context) {
-        if let Err(e) = self.sharing.ensure_cache_lock() {
-            self.sharing.error = Some(e);
-            self.sharing.open = true;
-            return;
+    pub(super) fn request_shared(&mut self, doc: SharedDocument, ctx: &egui::Context) {
+        let retained = match self.retain_local(doc.clone()) {
+            Ok(retained) => retained,
+            Err(e) => {
+                self.sharing.error = Some(e);
+                self.sharing.open = true;
+                return;
+            }
+        };
+        if self.dirty || self.has_draft() {
+            // Keep what was asked for, not today's merge: saving first can still add a change to it.
+            self.dialogs.pending = Some(PendingAction::Shared(Box::new(doc)));
+        } else {
+            self.activate_shared(retained);
         }
+        ctx.request_repaint();
+    }
+    /// The answer to the unsaved-changes prompt: open what was asked for, with everything saved since.
+    pub(super) fn open_requested_shared(&mut self, doc: SharedDocument) {
+        match self.retain_local(doc) {
+            Ok(doc) => self.activate_shared(doc),
+            Err(e) => {
+                self.sharing.error = Some(e);
+                self.sharing.open = true;
+            }
+        }
+    }
+    /// The household as it should open here: this device's protected copy, brought up to `doc`.
+    fn retain_local(&mut self, doc: SharedDocument) -> Result<SharedDocument, String> {
+        self.sharing.ensure_cache_lock()?;
         // An explicit Open also consults that household's protected cache. A fresh server read
         // after restart must never overwrite offline changes that were saved before shutdown.
         let cached = if self
@@ -615,90 +682,56 @@ impl App {
             .as_ref()
             .is_none_or(|d| d.working.id != doc.working.id)
         {
-            let id = match uuid::Uuid::parse_str(&doc.working.id) {
-                Ok(id) => id,
-                Err(_) => {
-                    self.sharing.error = Some("Invalid shared budget identity.".into());
-                    self.sharing.open = true;
-                    return;
-                }
-            };
+            let id = uuid::Uuid::parse_str(&doc.working.id).map_err(|_| "Invalid shared budget identity.")?;
             let path = self.sharing.cache.with_file_name(format!("shared-{id}.enc"));
             if path.exists() {
-                match client::load_device(&path) {
-                    Ok(d) => Some(d),
-                    Err(e) => {
-                        self.sharing.error = Some(format!(
-                            "The existing household cache could not be opened; it was kept unchanged. {e}"
-                        ));
-                        self.sharing.open = true;
-                        return;
-                    }
-                }
+                Some(client::load_device(&path).map_err(|e| {
+                    format!("The existing household cache could not be opened; it was kept unchanged. {e}")
+                })?)
             } else {
                 None
             }
         } else {
             None
         };
-        if let Some(current) = self
+        let Some(current) = self
             .sharing
             .document
             .as_ref()
             .filter(|d| d.working.id == doc.working.id)
             .or(cached.as_ref())
-        {
-            if !client::same_server(&current.connection.server, &doc.connection.server) {
-                self.sharing.error = Some("A protected cache with this household identity belongs to another server. It has been kept unchanged.".into());
-                self.sharing.open = true;
-                return;
-            }
-            if current.working.id == doc.working.id
-                && client::same_server(&current.connection.server, &doc.connection.server)
-            {
-                if !current.pending.is_empty() && current.connection.user.id != doc.connection.user.id {
-                    self.sharing.error = Some("This device has pending edits for a different account. Open its cached budget and export a backup, or sign in with that account to synchronize it first.".into());
-                    self.sharing.open = true;
-                    return;
-                }
-                if current.recovery_key.trim() != doc.recovery_key.trim() {
-                    self.sharing.error = Some("The household key differs from this device’s protected copy. The local copy has been kept.".into());
-                    self.sharing.open = true;
-                    return;
-                }
-                // Reopening the household must not turn a new remote baseline into a local overwrite.
-                let mut retained = current.clone();
-                retained.connection = doc.connection.clone();
-                retained.role = doc.role.clone();
-                if doc.revision > retained.revision {
-                    let remote = Remote {
-                        id: doc.working.id.clone(),
-                        name: doc.working.name.clone(),
-                        revision: doc.revision,
-                        payload: match client::seal(&doc.working, &retained.recovery_key, doc.revision) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                self.sharing.error = Some(e);
-                                return;
-                            }
-                        },
-                        updated_at: doc.last_sync.clone(),
-                        role: doc.role.clone(),
-                        summary: "Reopened shared version".into(),
-                    };
-                    if let Err(e) = retained.receive(remote) {
-                        self.sharing.error = Some(e);
-                        return;
-                    }
-                }
-                doc = retained;
-            }
+        else {
+            return Ok(doc);
+        };
+        if !client::same_server(&current.connection.server, &doc.connection.server) {
+            return Err("A protected cache with this household identity belongs to another server. It has been kept unchanged.".into());
         }
-        if self.dirty || self.has_draft() {
-            self.dialogs.pending = Some(PendingAction::Shared(Box::new(doc)));
-        } else {
-            self.perform_pending(PendingAction::Shared(Box::new(doc)), ctx);
+        // Unsent edits, and a review waiting for a choice, belong to the account that made them.
+        let undecided = !current.pending.is_empty() || current.conflict.is_some();
+        if undecided && current.connection.user.id != doc.connection.user.id {
+            return Err("This device has pending edits for a different account. Open its cached budget and export a backup, or sign in with that account to synchronize it first.".into());
         }
+        if current.recovery_key.trim() != doc.recovery_key.trim() {
+            return Err("The household key differs from this device’s protected copy. The local copy has been kept.".into());
+        }
+        // Reopening the household must not turn a new remote baseline into a local overwrite.
+        let mut retained = current.clone();
+        retained.connection = doc.connection.clone();
+        retained.role = doc.role.clone();
+        // What this device saved itself cannot be news to it: only a version read from the service is.
+        if doc.pending.is_empty() && doc.conflict.is_none() && retained.differs(doc.revision, &doc.last_sync) {
+            let payload = client::seal(&doc.working, &retained.recovery_key, doc.revision)?;
+            retained.receive(Remote {
+                id: doc.working.id.clone(),
+                name: doc.working.name.clone(),
+                revision: doc.revision,
+                payload,
+                updated_at: doc.last_sync.clone(),
+                role: doc.role.clone(),
+                summary: "Reopened shared version".into(),
+            })?;
+        }
+        Ok(retained)
     }
     pub(super) fn activate_shared(&mut self, doc: SharedDocument) {
         if let Err(e) = self.sharing.ensure_cache_lock() {
@@ -830,7 +863,7 @@ impl App {
                         self.sharing.username = connection.user.username.clone();
                         self.sharing.connection = Some(connection);
                         self.sharing.budgets = budgets;
-                        self.sharing.failures = 0;
+                        self.sharing.resume_polling();
                     }
                     Err(e) => self.sharing.error = Some(e),
                 },
@@ -868,6 +901,10 @@ impl App {
                             Err(e) if e.current.is_none() => self.sharing.failures.saturating_add(1),
                             _ => 0,
                         };
+                        self.sharing.hold = result
+                            .as_ref()
+                            .map_or_else(|e| Duration::from_secs(e.retry_after.min(3600)), |_| Duration::ZERO);
+                        self.sharing.signed_out = matches!(&result, Err(e) if e.status == 401);
                         match result {
                             Ok(remote) => {
                                 if let Some(operation) = operation {
@@ -879,6 +916,10 @@ impl App {
                                     self.sharing.preview = None;
                                     match result {
                                         Ok(()) => {
+                                            // An answer from before this receipt says nothing new.
+                                            let revision = current.revision;
+                                            self.sharing.deferred =
+                                                self.sharing.deferred.take().filter(|r| r.revision > revision);
                                             self.sharing.document = Some(current);
                                             self.sharing.sync_error = None;
                                         }
@@ -887,35 +928,23 @@ impl App {
                                         }
                                     }
                                 } else {
-                                    // The ordinary GET usually returns the revision we already have.
+                                    // The ordinary GET usually returns the version we already have.
                                     // Drop it before cloning, decrypting or flushing either device cache,
-                                    // including while a modal keeps newer revisions deferred.
-                                    let revision = self.sharing.document.as_ref().unwrap().revision;
-                                    if remote.id != id || remote.revision < revision {
-                                        self.sharing.sync_error = Some("The service returned an older or different household. Your local copy was kept. Check the service before syncing again.".into());
+                                    // including while a modal keeps another version deferred.
+                                    let current = self.sharing.document.as_ref().unwrap();
+                                    if remote.id != id {
+                                        self.sharing.sync_error = Some("The service returned a different household. Your local copy was kept. Check the service before syncing again.".into());
                                     } else {
-                                        if remote.revision > revision
-                                            && self
-                                                .sharing
-                                                .deferred
-                                                .as_ref()
-                                                .is_none_or(|old| remote.revision > old.revision)
-                                        {
-                                            self.sharing.deferred = Some(remote);
-                                        }
+                                        // Only one request runs at a time, so the last answer is the newest.
+                                        self.sharing.deferred = current
+                                            .differs(remote.revision, &remote.updated_at)
+                                            .then_some(remote);
                                         self.sharing.sync_error = None;
                                     }
                                 }
                             }
                             Err(e) => {
-                                if let Some(remote) = e.current.filter(|r| {
-                                    r.id == id
-                                        && self
-                                            .sharing
-                                            .deferred
-                                            .as_ref()
-                                            .is_none_or(|old| old.revision < r.revision)
-                                }) {
+                                if let Some(remote) = e.current.filter(|r| r.id == id) {
                                     self.sharing.deferred = Some(*remote);
                                 }
                                 self.sharing.sync_error = Some(if e.status == 401 {
@@ -931,7 +960,7 @@ impl App {
                 Event::Unchanged { id } => {
                     if self.sharing.document.as_ref().is_some_and(|d| d.working.id == id) {
                         self.sharing.sync_error = None;
-                        self.sharing.failures = 0;
+                        self.sharing.resume_polling();
                     }
                 }
             }
@@ -946,7 +975,7 @@ impl App {
                     .sharing
                     .document
                     .as_ref()
-                    .is_some_and(|d| remote.revision > d.revision)
+                    .is_some_and(|d| d.differs(remote.revision, &remote.updated_at))
                 {
                     let mut current = self.sharing.document.clone().unwrap();
                     let result = current.receive(remote).and_then(|changed| {
@@ -975,7 +1004,7 @@ impl App {
         let Some(current) = self.sharing.document.as_ref() else {
             return;
         };
-        if current.conflict.is_some() {
+        if current.conflict.is_some() || self.sharing.signed_out {
             return;
         }
         let remaining = self
@@ -988,12 +1017,11 @@ impl App {
         }
         let id = current.working.id.clone();
         let connection = current.connection.clone();
-        // The newest revision this device already holds, applied or waiting for a dialog to close.
-        let known = self
-            .sharing
-            .deferred
-            .as_ref()
-            .map_or(current.revision, |remote| remote.revision.max(current.revision));
+        // The version this device heard of last, applied or waiting for a dialog to close.
+        let (known, saved_at) = self.sharing.deferred.as_ref().map_or_else(
+            || (current.revision, current.last_sync.clone()),
+            |remote| (remote.revision, remote.updated_at.clone()),
+        );
         let prepared = if let Some(first) = current.pending.first() {
             if let Some(request) = &first.request {
                 // A saved immutable request may be retried without re-encryption or another flush.
@@ -1029,7 +1057,7 @@ impl App {
                 if let Some(body) = prepared {
                     api.commit(&id, body).map(Some)
                 } else {
-                    api.remote_if_changed(&id, known)
+                    api.remote_if_changed(&id, known, &saved_at)
                 }
             });
             match result.transpose() {
@@ -1182,16 +1210,23 @@ impl App {
                 self.sharing.saved_key = false;
             }
             Some("create") => {
+                // Everything the service or another device would refuse is said now. After this the
+                // household waits on this device until the service accepts it.
                 let result = self.db.as_ref().ok_or("No budget is open.".into()).and_then(|db| {
-                    client::household_today(&self.sharing.zone)?;
-                    snapshot_from_db_with_operation(
+                    if let Some(problem) = self.sharing.name_problem() {
+                        return Err(problem.to_string());
+                    }
+                    let today = client::household_today(&self.sharing.zone)?;
+                    let snapshot = snapshot_from_db_with_operation(
                         db,
                         &uuid::Uuid::new_v4().to_string(),
-                        &self.sharing.name,
+                        self.sharing.name.trim(),
                         &self.sharing.zone,
                         None,
                         &uuid::Uuid::new_v4().to_string(),
-                    )
+                    )?;
+                    snapshot_to_db(&snapshot, today, today, 12)?;
+                    Ok(snapshot)
                 });
                 match result {
                     Err(e) => self.sharing.error = Some(e),
@@ -1246,15 +1281,30 @@ impl App {
                     Err(e) => self.sharing.error = Some(e),
                 }
             }
+            Some("drop-create") => self.sharing.confirm_drop = true,
+            Some("keep-create") => self.sharing.confirm_drop = false,
+            Some("drop-create-now") => {
+                self.sharing.confirm_drop = false;
+                let removed = self.sharing.ensure_cache_lock().and_then(|_| {
+                    std::fs::remove_file(self.sharing.creation_path())
+                        .map_err(|e| format!("The pending household could not be dropped: {e}"))
+                });
+                self.sharing.error = removed.err();
+            }
             Some("sync") => {
                 self.sharing.error = None;
-                self.sharing.failures = 0;
+                self.sharing.resume_polling();
                 self.sharing.last_poll = Instant::now() - POLL_INTERVAL;
             }
             Some("export") => {
                 self.export_shared_copy();
             }
-            Some(choice @ ("mine" | "theirs")) => self.resolve_shared(choice == "mine"),
+            Some("mine") => self.resolve_shared(Resolution::Reapply),
+            Some("whole") => self.resolve_shared(Resolution::KeepWhole),
+            Some("theirs") => self.resolve_shared(Resolution::UseShared),
+            Some("abandon") => {
+                self.sharing.confirm_discard = self.sharing.document.as_ref().map(|d| d.pending.len());
+            }
             Some("discard") => self.discard_shared(),
             Some("keep-discard") => self.sharing.confirm_discard = None,
             Some("recover") => {
@@ -1299,7 +1349,7 @@ impl App {
         self.title_dirty = true;
         Ok(())
     }
-    fn resolve_shared(&mut self, keep_local: bool) {
+    fn resolve_shared(&mut self, choice: Resolution) {
         if self.has_draft() {
             self.sharing.error = Some("Finish your open editor before resolving the shared conflict.".into());
             return;
@@ -1311,17 +1361,22 @@ impl App {
         let Some(doc) = self.sharing.document.clone() else {
             return;
         };
-        // Replacing this device's changes asks first; the discard itself keeps a copy.
-        if !keep_local && !doc.pending.is_empty() {
+        // Replacing what only this device has asks first; the discard itself keeps a copy.
+        if choice == Resolution::UseShared && (!doc.pending.is_empty() || doc.rewound()) {
             self.sharing.confirm_discard = Some(doc.pending.len());
             return;
         }
-        if let Err(e) = self.apply_resolution(doc, keep_local) {
+        if let Err(e) = self.apply_resolution(doc, choice) {
             self.sharing.error = Some(e);
         }
     }
-    fn apply_resolution(&mut self, mut doc: SharedDocument, keep_local: bool) -> Result<(), String> {
-        doc.resolve(keep_local)?;
+    fn apply_resolution(&mut self, mut doc: SharedDocument, choice: Resolution) -> Result<(), String> {
+        match choice {
+            Resolution::KeepWhole => doc.keep_whole()?,
+            // Unsent edits the service refuses, with no other version to choose.
+            Resolution::UseShared if doc.conflict.is_none() => doc.abandon(),
+            _ => doc.resolve(choice == Resolution::Reapply)?,
+        }
         self.store_shared_update(doc)?;
         self.sharing.confirm_discard = None;
         self.sharing.sync_error = None;
@@ -1346,12 +1401,18 @@ impl App {
                 return;
             }
         };
-        match self.apply_resolution(doc, false) {
+        let undecided = doc.conflict.is_some();
+        match self.apply_resolution(doc, Resolution::UseShared) {
             Ok(()) => self.notify(
                 "Using the current shared version. A copy of your discarded changes is kept under Shared budget.",
             ),
             Err(e) => {
-                if self.sharing.document.as_ref().is_some_and(|d| d.conflict.is_some()) {
+                if self
+                    .sharing
+                    .document
+                    .as_ref()
+                    .is_some_and(|d| d.conflict.is_some() == undecided)
+                {
                     let _ = std::fs::remove_file(copy);
                 }
                 self.sharing.error = Some(e);
@@ -1482,8 +1543,17 @@ mod tests {
                 result: Ok(first),
             },
         );
-        assert!(app.sharing.sync_error.as_deref().unwrap().contains("older"));
+        // The open form is left alone. The rollback waits behind it, and following it is never automatic.
         assert_eq!(app.sharing.document.as_ref().unwrap().revision, 2);
+        assert_eq!(app.sharing.error.as_deref(), Some("Check your passcode."));
+        assert!(app.sharing.sync_error.is_none());
+        app.sharing.open = false;
+        app.poll_shared(&egui::Context::default());
+        let doc = app.sharing.document.as_ref().unwrap();
+        assert_eq!(doc.revision, 2);
+        assert!(doc.rewound() && app.sharing.open, "an earlier version is reviewed, not followed");
+        // The service had only answered from an old copy: its next answer settles it.
+        app.sharing.open = false;
         deliver(
             &mut app,
             Event::Sync {
@@ -1493,8 +1563,6 @@ mod tests {
             },
         );
         assert!(app.sharing.sync_error.is_none());
-        assert_eq!(app.sharing.error.as_deref(), Some("Check your passcode."));
-        assert!(app.sharing.status(false).unwrap().contains("up to date"));
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1504,7 +1572,7 @@ mod tests {
     fn failed_syncs_wait_longer_each_time_until_one_succeeds() {
         let (mut app, dir) = setup();
         let id = app.sharing.document.as_ref().unwrap().working.id.clone();
-        let offline = || client::ServiceError { status: 0, message: "Could not reach the sync service.".into(), current: None };
+        let offline = || client::ServiceError { status: 0, message: "Could not reach the sync service.".into(), ..Default::default() };
         assert_eq!(app.sharing.poll_interval(), Duration::from_secs(5));
         for seconds in [10, 20, 40, 40] {
             deliver(&mut app, Event::Sync { id: id.clone(), operation: None, result: Err(offline()) });
@@ -2210,6 +2278,123 @@ mod tests {
         app.sharing.open = false;
         newer.notes
     }
+    /// The service was restored from a backup while this device had nothing unsent. Returns its notes.
+    fn rolled_back(app: &mut App) -> String {
+        let doc = app.sharing.document.as_ref().unwrap().clone();
+        let id = doc.working.id.clone();
+        let mut newest = doc.working.clone();
+        newest.notes = "Saved since the backup".into();
+        let sync = |s: &budget_core::sharing::Snapshot, revision| Event::Sync {
+            id: id.clone(),
+            operation: None,
+            result: Ok(remote(s, &doc.recovery_key, revision)),
+        };
+        deliver(app, sync(&newest, 3));
+        assert_eq!(app.db.as_ref().unwrap().notes, newest.notes);
+        let mut backup = doc.working.clone();
+        backup.notes = "From the backup".into();
+        deliver(app, sync(&backup, 2));
+        backup.notes
+    }
+    #[test]
+    fn after_a_rollback_this_devices_version_can_be_sent_to_everyone() {
+        let (mut app, _dir) = setup();
+        rolled_back(&mut app);
+        let doc = app.sharing.document.as_ref().unwrap();
+        assert!(doc.rewound() && doc.pending.is_empty() && app.sharing.open);
+        assert_eq!(app.db.as_ref().unwrap().notes, "Saved since the backup");
+        assert!(client::load_device(&app.sharing.cache).unwrap().rewound(), "the review survives a restart");
+        app.resolve_shared(Resolution::KeepWhole);
+        assert!(app.sharing.error.is_none(), "{:?}", app.sharing.error);
+        let doc = app.sharing.document.as_mut().unwrap();
+        assert_eq!((doc.revision, doc.pending.len(), doc.working.notes.as_str()), (2, 1, "Saved since the backup"));
+        assert_eq!(doc.prepare().unwrap().unwrap()["expectedUpdatedAt"], "fixture-2");
+    }
+    #[test]
+    fn following_a_rollback_asks_first_and_can_be_undone() {
+        let (mut app, _dir) = setup();
+        let backup = rolled_back(&mut app);
+        app.resolve_shared(Resolution::UseShared);
+        assert_eq!(app.sharing.confirm_discard, Some(0), "what only this device has is not replaced unasked");
+        assert_eq!(app.db.as_ref().unwrap().notes, "Saved since the backup");
+        app.discard_shared();
+        assert_eq!(app.db.as_ref().unwrap().notes, backup);
+        assert_eq!(app.sharing.document.as_ref().unwrap().revision, 2);
+        app.sharing.load_discarded();
+        app.recover_discarded(0);
+        assert!(app.sharing.error.is_none(), "{:?}", app.sharing.error);
+        assert_eq!(app.db.as_ref().unwrap().notes, "Saved since the backup");
+    }
+    #[test]
+    fn a_refused_edit_can_be_dropped_and_brought_back() {
+        let (mut app, _dir) = setup();
+        let before = app.db.as_ref().unwrap().notes.clone();
+        app.db.as_mut().unwrap().notes = "The service refuses this".into();
+        app.changed();
+        let doc = app.sharing.document.as_mut().unwrap();
+        let operation = doc.prepare().unwrap().unwrap()["operationId"].as_str().unwrap().to_string();
+        let id = doc.working.id.clone();
+        let refused = client::ServiceError { status: 413, message: "Too large.".into(), ..Default::default() };
+        deliver(&mut app, Event::Sync { id: id.clone(), operation: Some(operation), result: Err(refused) });
+        assert_eq!(app.sharing.sync_error.as_deref(), Some("Too large."));
+        app.discard_shared();
+        let doc = app.sharing.document.as_ref().unwrap();
+        assert!(doc.pending.is_empty() && doc.conflict.is_none() && app.sharing.sync_error.is_none());
+        assert_eq!(app.db.as_ref().unwrap().notes, before);
+        assert!(client::load_device(&app.sharing.cache).unwrap().pending.is_empty());
+        assert_eq!(app.sharing.discarded_files(&id).len(), 1);
+        app.sharing.load_discarded();
+        app.recover_discarded(0);
+        assert_eq!(app.db.as_ref().unwrap().notes, "The service refuses this");
+    }
+    #[test]
+    fn a_wait_the_service_asks_for_is_kept_and_an_ended_session_is_not_asked_again() {
+        let (mut app, _dir) = setup();
+        let id = app.sharing.document.as_ref().unwrap().working.id.clone();
+        let refuse = |status, retry_after| Event::Sync {
+            id: id.clone(),
+            operation: None,
+            result: Err(client::ServiceError { status, retry_after, message: "Refused.".into(), current: None }),
+        };
+        deliver(&mut app, refuse(429, 600));
+        assert_eq!(app.sharing.poll_interval(), Duration::from_secs(600));
+        deliver(&mut app, refuse(429, u64::MAX));
+        assert_eq!(app.sharing.poll_interval(), Duration::from_secs(3600), "never more than an hour");
+        app.sharing.last_poll = Instant::now() - Duration::from_secs(60);
+        deliver(&mut app, refuse(401, 0));
+        assert!(app.sharing.signed_out);
+        app.sharing.last_poll = Instant::now() - Duration::from_secs(300);
+        app.poll_shared(&egui::Context::default());
+        assert!(app.sharing.job.is_none(), "an ended session is not asked again and again");
+        let connection = app.sharing.document.as_ref().unwrap().connection.clone();
+        deliver(&mut app, Event::SignedIn(Ok((connection, vec![]))));
+        assert!(!app.sharing.signed_out && app.sharing.poll_interval() == Duration::from_secs(5));
+    }
+    #[test]
+    fn saving_before_a_shared_budget_is_reopened_keeps_the_saved_edit() {
+        let (mut app, _dir) = setup();
+        let doc = app.sharing.document.clone().unwrap();
+        app.db.as_mut().unwrap().notes = "Not saved yet".into();
+        app.dirty = true;
+        app.request_shared(doc, &egui::Context::default());
+        let Some(action) = app.dialogs.pending.clone() else { panic!("the unsaved edit is asked about") };
+        assert!(app.save());
+        app.perform_pending(action, &egui::Context::default());
+        assert_eq!(app.db.as_ref().unwrap().notes, "Not saved yet");
+        let doc = app.sharing.document.as_ref().unwrap();
+        assert_eq!((doc.pending.len(), doc.working.notes.as_str()), (1, "Not saved yet"));
+        assert_eq!(client::load_device(&app.sharing.cache).unwrap().pending.len(), 1);
+    }
+    #[test]
+    fn a_household_name_the_service_would_refuse_is_stopped_first() {
+        let (mut app, _dir) = setup();
+        app.sharing.name = "é".repeat(100);
+        assert!(app.sharing.name_problem().is_none());
+        app.sharing.name.push('é');
+        assert!(app.sharing.name_problem().unwrap().contains("100"));
+        app.sharing.name = "  ".into();
+        assert!(app.sharing.name_problem().is_some());
+    }
     #[test]
     fn a_conflict_stops_edits_but_not_looking() {
         let (mut app, _dir) = setup();
@@ -2228,7 +2413,7 @@ mod tests {
         assert!(app.save(), "nothing new needs saving, so Ctrl+S has nothing to refuse");
         assert!(!app.dirty);
         assert!(app.banner.is_none());
-        app.resolve_shared(false);
+        app.resolve_shared(Resolution::UseShared);
         app.discard_shared();
         let doc = app.sharing.document.as_ref().unwrap();
         assert!(doc.conflict.is_none(), "{:?}", app.sharing.error);
@@ -2246,7 +2431,7 @@ mod tests {
             .set_note(20261029, Some("Applied during the conflict"));
         app.changed();
         assert!(app.dirty, "the queue is closed, so this edit is not saved yet");
-        app.resolve_shared(true);
+        app.resolve_shared(Resolution::Reapply);
         let doc = app.sharing.document.as_ref().unwrap();
         assert!(doc.conflict.is_none(), "{:?}", app.sharing.error);
         assert_eq!(
@@ -2269,7 +2454,7 @@ mod tests {
     fn using_the_shared_version_asks_first_keeps_a_protected_copy_and_can_be_undone() {
         let (mut app, dir) = setup();
         let theirs = conflicted(&mut app);
-        app.resolve_shared(false);
+        app.resolve_shared(Resolution::UseShared);
         let doc = app.sharing.document.as_ref().unwrap();
         assert_eq!(app.sharing.confirm_discard, Some(1));
         assert!(
@@ -2324,7 +2509,7 @@ mod tests {
     fn a_copy_that_cannot_be_written_leaves_the_conflict_and_the_changes_alone() {
         let (mut app, dir) = setup();
         conflicted(&mut app);
-        app.resolve_shared(false);
+        app.resolve_shared(Resolution::UseShared);
         let blocker = dir.join("not-a-directory");
         std::fs::write(&blocker, b"fixture").unwrap();
         let cache = std::mem::replace(&mut app.sharing.cache, blocker.join("shared.enc"));

@@ -53,10 +53,10 @@ function checkState(name, value) {
   const remote = value.conflict;
   if (
     remote &&
-    (!value.pending.length ||
+    ((!value.pending.length && !remote.rewound) ||
       remote.snapshot?.id !== id ||
       !Number.isSafeInteger(remote.revision) ||
-      remote.revision <= value.revision)
+      (remote.revision <= value.revision && !remote.rewound))
   )
     throw unavailable();
   const newest = value.pending.at(-1)?.snapshot ?? value.baseline;
@@ -85,7 +85,8 @@ export async function openStorage() {
   });
   function transact(mode, action) {
     return new Promise((resolve, reject) => {
-      const tx = db.transaction('records', mode);
+      // Strict: an edit reported as saved is on the storage itself, also if the battery runs out now.
+      const tx = db.transaction('records', mode, { durability: 'strict' });
       let value;
       const request = action(tx.objectStore('records'));
       request.onsuccess = () => {
@@ -160,6 +161,11 @@ export async function openStorage() {
     put,
     rememberKey,
     protectExisting,
+    // The households this account has saved work for, whether or not it can still open them.
+    savedFor: async (account) =>
+      (await transact('readonly', (s) => s.getAllKeys()))
+        .filter((name) => isState(name) && name.startsWith(`state:${account}:`))
+        .map((name) => name.split(':')[2]),
     remove: (name) => transact('readwrite', (s) => s.delete(name))
   };
 }

@@ -369,3 +369,20 @@ fn passcode_wrap_enforces_policy_and_fresh_full_length_entropy() {
         "entropy":{"salt":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"nonce":[0,0,0,0,0,0,0,0,0,0,0,0]}}));
     assert_eq!(bad_key["ok"], json!(false));
 }
+
+#[test]
+fn an_edit_that_would_make_the_household_unopenable_is_refused() {
+    let empty = snapshot_from_db(&BudgetDb::new_with_today(&Cal::from_int(20261001), 12, false, 20261029), "fixture", "Test", "America/Halifax", None).unwrap();
+    let add = |snapshot: &Snapshot, start: i32| {
+        let mut p = Payment::new(start);
+        p.description = "Rent".into();
+        p.amount = -10.;
+        apply_command(snapshot, 20261029, &json!({"type":"put_payment","payment":p}), &format!("add-{start}"))
+    };
+    let error = add(&empty, 10260101).unwrap_err();
+    assert!(error.contains("Check the year"), "{error}");
+    // Old but real dates stay possible, and what is accepted still opens decades from now.
+    let old = add(&empty, 19260101).unwrap();
+    assert!(snapshot_to_db(&old, 20561029, 20561029, 12).is_ok());
+    assert!(add(&old, 20261101).is_ok());
+}

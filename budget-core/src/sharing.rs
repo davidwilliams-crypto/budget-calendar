@@ -292,11 +292,41 @@ pub fn snapshot_to_db(
     db.next_payment_id = snapshot.next_id;
     let (start, end) = db.checked_window(&Cal::from_int(view_date), months, false)?;
     let days = Cal::diff(&start, &end).max(0) as usize + 1;
-    if days > 366000 || days.saturating_mul(db.payments.len().max(1)) > 8000000 {
+    if !history_fits(days, db.payments.len()) {
         return Err("Budget history exceeds the shared engine calculation bound.".into());
     }
     db.place_window(start, end);
     Ok(db)
+}
+fn history_fits(days: usize, payments: usize) -> bool {
+    days <= 366_000 && days.saturating_mul(payments.max(1)) <= 8_000_000
+}
+fn history_days(snapshot: &Snapshot, today: i32) -> Result<usize, String> {
+    let mut db = BudgetDb::new_with_today(&Cal::from_int(today), 0, false, today);
+    db.payments = snapshot.payments.iter().map(|p| p.payment.clone()).collect();
+    db.adjustments = snapshot.adjustments.clone();
+    let (start, end) = db.checked_window(&Cal::from_int(today), 12, false)?;
+    Ok(Cal::diff(&start, &end).max(0) as usize + 1)
+}
+/// Refuses an edit whose result no device could open again, which is what a mistyped year such as 1026
+/// does. An edit that reaches further back must also leave room for years of ordinary use, since the
+/// history grows by a day every day.
+pub fn check_history(before: &Snapshot, after: &Snapshot, today: i32) -> Result<(), String> {
+    let days = history_days(after, today)?;
+    let payments = after.payments.len();
+    if history_fits(days + 366 * 50, 1) && history_fits(days + 366 * 2, payments) {
+        return Ok(());
+    }
+    let grew = days > history_days(before, today)?;
+    if grew || !history_fits(days, payments) {
+        return Err(if grew {
+            "That date is too far back for a shared budget. Check the year."
+        } else {
+            "This shared budget has too many entries for the years it covers. Move old entries to another budget first."
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn required<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
@@ -527,7 +557,9 @@ pub fn apply_command(
         }
         _ => return Err("Unsupported command.".into()),
     }
-    snapshot_from_db_with_operation(&db, &s.id, &name, &s.time_zone, Some(s), operation_id)
+    let next = snapshot_from_db_with_operation(&db, &s.id, &name, &s.time_zone, Some(s), operation_id)?;
+    check_history(s, &next, today)?;
+    Ok(next)
 }
 
 fn dispatch(mut v: Value) -> Result<Value, String> {

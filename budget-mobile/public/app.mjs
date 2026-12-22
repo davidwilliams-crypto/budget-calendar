@@ -53,12 +53,14 @@ let db,
   syncAsked = false,
   syncFailures = 0,
   syncRetryAt = 0,
+  syncWaiting = false, // a conflict is waiting for the open form to close
   selectedDate,
   history = [],
   members = [],
   invites = [],
   budgets = [],
   unpaidOpen = false,
+  leftBehind = [], // saved work for households this account can no longer open
   signInNeeded = false,
   installPrompt,
   contextEpoch = 0,
@@ -442,10 +444,10 @@ function emptyHousehold() {
   if (budgets.length) {
     root.innerHTML = `<main class="auth-shell"><h1>Open a household</h1><p class="lead">Signed in as ${esc(user.username)}. Choose a household to open with its passcode or recovery key.</p>
    ${syncError ? `<p class="error-box" role="alert">${esc(syncError)}</p>` : ''}
-   <div class="stack">${button('Unlock household', 'unlock', 'primary wide')}${button('Sign in again', 'reauth', 'quiet-button')}${button('Sign out', 'logout', 'quiet-button')}</div></main>`;
+   <div class="stack">${button('Unlock household', 'unlock', 'primary wide')}${button('Sign in again', 'reauth', 'quiet-button')}${button('Sign out', 'logout', 'quiet-button')}</div>${leftBehindMarkup()}</main>`;
     return;
   }
-  root.innerHTML = `<main class="auth-shell"><div class="topbar"><img src="./icon-192.png" class="brand-mark" alt=""><div class="brand"><strong>Welcome, ${esc(user.username)}</strong><p class="eyebrow">Your household starts here</p></div></div><h1>Make room for<br>the days ahead.</h1><p class="lead">Create a private household budget, or accept the invitation shared with you.</p>${isOffline() ? '<div class="warning-box" role="status">You are offline. Reconnect to open or create a household.</div>' : syncError ? `<div class="error-box">${esc(syncError)}</div>` : ''}<div class="panel stack">${button('Create household budget', 'create', 'primary wide')}${button('Accept invitation', 'join', 'secondary wide')}${button('Sign in again', 'reauth', 'quiet-button')} ${button('Sign out', 'logout', 'quiet-button')}</div><p class="help">Creating a budget chooses a household passcode you can remember. Share it privately with members after inviting them; the recovery key stays the emergency backup.</p></main>`;
+  root.innerHTML = `<main class="auth-shell"><div class="topbar"><img src="./icon-192.png" class="brand-mark" alt=""><div class="brand"><strong>Welcome, ${esc(user.username)}</strong><p class="eyebrow">Your household starts here</p></div></div><h1>Make room for<br>the days ahead.</h1><p class="lead">Create a private household budget, or accept the invitation shared with you.</p>${isOffline() ? '<div class="warning-box" role="status">You are offline. Reconnect to open or create a household.</div>' : syncError ? `<div class="error-box">${esc(syncError)}</div>` : ''}<div class="panel stack">${button('Create household budget', 'create', 'primary wide')}${button('Accept invitation', 'join', 'secondary wide')}${button('Sign in again', 'reauth', 'quiet-button')} ${button('Sign out', 'logout', 'quiet-button')}</div>${leftBehindMarkup()}<p class="help">Creating a budget chooses a household passcode you can remember. Share it privately with members after inviting them; the recovery key stays the emergency backup.</p></main>`;
 }
 const navPaths = {
   today: 'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0 M12 6v6l4 2',
@@ -645,13 +647,13 @@ function undoPanel() {
     : '';
 }
 function activityView() {
-  return `<div class="page-heading"><div><p class="eyebrow">A shared picture</p><h1>Household activity.</h1><p>Changes acknowledged by your private service.</p></div>${button('Refresh', 'refresh-activity', 'quiet-button')}</div>${undoPanel()}<div class="panel">${history.length ? history.map((h) => `<div class="activity-row"><div class="row"><strong>${esc(h.summary || 'Budget created')}</strong><span class="badge">v${esc(h.revision)}</span></div><small>${esc(h.author?.username || 'Household member')} · ${esc(new Date(h.createdAt).toLocaleString())}</small>${button('Review this snapshot', 'history-review', 'quiet-button', `data-revision="${esc(h.revision)}"`)}</div>`).join('') : '<p>No activity loaded yet. Reconnect and refresh to see shared changes.</p>'}</div>${state.value.pending.length ? `<div class="panel"><h2>Only on this device</h2><p>${state.value.pending.length} pending change(s). They are saved locally and will appear in shared activity after the service acknowledges them.</p></div>` : ''}`;
+  return `<div class="page-heading"><div><p class="eyebrow">A shared picture</p><h1>Household activity.</h1><p>Changes acknowledged by your private service.</p></div>${button('Refresh', 'refresh-activity', 'quiet-button')}</div>${undoPanel()}<div class="panel">${history.length ? history.map((h) => `<div class="activity-row"><div class="row"><strong>${esc(h.summary || 'Budget created')}</strong><span class="badge">v${esc(h.revision)}</span></div><small>${esc(h.author?.username || 'Household member')} · ${esc(new Date(h.createdAt).toLocaleString())}</small>${button('Review this snapshot', 'history-review', 'quiet-button', `data-revision="${esc(h.revision)}"`)}</div>`).join('') : '<p>No activity loaded yet. Reconnect and refresh to see shared changes.</p>'}</div>${state.value.pending.length ? `<div class="panel"><h2>Only on this device</h2><p>${state.value.pending.length} pending change(s). They are saved locally and will appear in shared activity after the service acknowledges them.</p>${syncError ? `<p>${esc(syncError)}</p>` : ''}${state.value.conflict ? '' : button('Discard unsent changes…', 'abandon', 'quiet-button danger')}</div>` : ''}`;
 }
 function settingsView() {
-  return `<div class="page-heading"><div><p class="eyebrow">Make it yours</p><h1>Your household.</h1><p>Private by design. Shared by invitation.</p></div></div><div class="panel"><h2>Account & connection</h2><p>Signed in as <strong>${esc(user.username)}</strong><br>${esc(location.origin)}<br>Role: ${esc(budget.role || 'member')}</p>${button('Sync now', 'sync', 'secondary')} ${button('Sign in again', 'reauth', 'quiet-button')} ${button('Sign out', 'logout', 'quiet-button')}<p class="help">Pending changes remain on this device. Signing out does not clear your locally saved budget.</p>${budgets.length > 1 ? `<label>Open household<select id="budget-picker">${budgets.map((b) => `<option value="${esc(b.id)}" ${b.id === budget.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>` : ''}</div><div class="panel"><div class="row"><h2>Members</h2>${button('Refresh', 'refresh-members', 'quiet-button')}</div>${members.map((m) => `<div class="member"><span class="avatar member-avatar" aria-hidden="true">${esc(m.username.slice(0, 1).toUpperCase())}</span><div><strong>${esc(m.username)}</strong><small>${esc(m.role)}</small></div>${budget.role === 'owner' && m.role !== 'owner' ? button('Revoke', 'revoke', 'quiet-button danger', `data-id="${esc(m.id)}"`) : ''}</div>`).join('') || '<p class="help">Connect to see who shares this household.</p>'}${invites.length ? `<h3>Waiting invitations</h3>${invites.map((i) => `<div class="member"><div><strong>${esc(i.recipient)}</strong><small>Expires ${esc(new Date(i.expiresAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}</small></div>${button('Cancel', 'cancel-invite', 'quiet-button danger', `data-id="${esc(i.id)}" aria-label="Cancel the invitation for ${esc(i.recipient)}"`)}</div>`).join('')}` : ''}${budget.role === 'owner' ? button('Invite a household member', 'invite', 'secondary wide') : ''}${button('Accept an invitation', 'join', 'quiet-button')}</div><div class="panel"><h2>Passcode, recovery & backups</h2><p>Members unlock this household on a new device with its passcode. Your account password cannot decrypt a budget; the recovery key is the emergency backup if the passcode is lost.</p><div class="stack">${passcodeSet === null ? '<p class="help">Connect to see or change the household passcode.</p>' : ''}${budget.role === 'owner' && passcodeSet !== null ? button(passcodeSet ? 'Change household passcode' : 'Set household passcode', 'passcode', 'secondary wide') : ''}${budget.role === 'owner' && passcodeSet ? button('Remove household passcode', 'passcode-remove', 'quiet-button danger') : ''}${passcodeSet ? button('Show recovery key', 'show-key', 'quiet-button') : ''}${button('Export encrypted backup', 'backup', 'secondary wide')}${button('Restore encrypted backup', 'restore', 'secondary wide')}${button('Export budget file (.bgt)', 'export-bgt', 'secondary wide')}${button('Create another household', 'create', 'quiet-button')}</div><p class="help">A backup includes one current local snapshot with pending edits reflected in it. The replay queue and server history are retained separately. Choose a password to protect a .bgt file. Keep the password with your recovery information.</p></div><div class="panel"><h2>On your home screen</h2><p>In Android Chrome, open the browser menu and choose “Add to Home screen” or “Install app”. Open this app once online to cache its calculation engine. ${installPrompt ? 'An install action is ready below.' : ''}</p>${installPrompt ? button('Install Budget Calendar', 'install', 'secondary wide') : ''}<p class="help">Browser storage can be cleared or evicted. A local save is not a shared backup; “Synced” means the service acknowledged your changes.</p></div>`;
+  return `<div class="page-heading"><div><p class="eyebrow">Make it yours</p><h1>Your household.</h1><p>Private by design. Shared by invitation.</p></div></div><div class="panel"><h2>Account & connection</h2><p>Signed in as <strong>${esc(user.username)}</strong><br>${esc(location.origin)}<br>Role: ${esc(budget.role || 'member')}</p>${button('Sync now', 'sync', 'secondary')} ${button('Sign in again', 'reauth', 'quiet-button')} ${button('Change password', 'password', 'quiet-button')} ${button('Sign out', 'logout', 'quiet-button')}<p class="help">Pending changes remain on this device. Signing out does not clear your locally saved budget.</p>${budgets.length > 1 ? `<label>Open household<select id="budget-picker">${budgets.map((b) => `<option value="${esc(b.id)}" ${b.id === budget.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>` : ''}</div><div class="panel"><div class="row"><h2>Members</h2>${button('Refresh', 'refresh-members', 'quiet-button')}</div>${members.map((m) => `<div class="member"><span class="avatar member-avatar" aria-hidden="true">${esc(m.username.slice(0, 1).toUpperCase())}</span><div><strong>${esc(m.username)}</strong><small>${esc(m.role)}</small></div>${budget.role === 'owner' && m.role !== 'owner' ? button('Revoke', 'revoke', 'quiet-button danger', `data-id="${esc(m.id)}"`) : ''}</div>`).join('') || '<p class="help">Connect to see who shares this household.</p>'}${invites.length ? `<h3>Waiting invitations</h3>${invites.map((i) => `<div class="member"><div><strong>${esc(i.recipient)}</strong><small>Expires ${esc(new Date(i.expiresAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}</small></div>${button('Cancel', 'cancel-invite', 'quiet-button danger', `data-id="${esc(i.id)}" aria-label="Cancel the invitation for ${esc(i.recipient)}"`)}</div>`).join('')}` : ''}${budget.role === 'owner' ? button('Invite a household member', 'invite', 'secondary wide') : ''}${button('Accept an invitation', 'join', 'quiet-button')}</div>${leftBehindMarkup()}<div class="panel"><h2>Passcode, recovery & backups</h2><p>Members unlock this household on a new device with its passcode. Your account password cannot decrypt a budget; the recovery key is the emergency backup if the passcode is lost.</p><div class="stack">${passcodeSet === null ? '<p class="help">Connect to see or change the household passcode.</p>' : ''}${budget.role === 'owner' && passcodeSet !== null ? button(passcodeSet ? 'Change household passcode' : 'Set household passcode', 'passcode', 'secondary wide') : ''}${budget.role === 'owner' && passcodeSet ? button('Remove household passcode', 'passcode-remove', 'quiet-button danger') : ''}${passcodeSet ? button('Show recovery key', 'show-key', 'quiet-button') : ''}${button('Export encrypted backup', 'backup', 'secondary wide')}${button('Restore encrypted backup', 'restore', 'secondary wide')}${button('Export budget file (.bgt)', 'export-bgt', 'secondary wide')}${button('Create another household', 'create', 'quiet-button')}</div><p class="help">A backup includes one current local snapshot with pending edits reflected in it. The replay queue and server history are retained separately. Choose a password to protect a .bgt file. Keep the password with your recovery information.</p></div><div class="panel"><h2>On your home screen</h2><p>In Android Chrome, open the browser menu and choose “Add to Home screen” or “Install app”. Open this app once online to cache its calculation engine. ${installPrompt ? 'An install action is ready below.' : ''}</p>${installPrompt ? button('Install Budget Calendar', 'install', 'secondary wide') : ''}<p class="help">Browser storage can be cleared or evicted. A local save is not a shared backup; “Synced” means the service acknowledged your changes.</p></div>`;
 }
 function conflictView() {
-  return `<section class="warning-box" role="alert"><h2>Two versions need your review.</h2><p>Your edits are safe on this device. Another device saved a newer revision. Review both before choosing what to keep.</p>${button('Review versions', 'review-conflict', 'secondary')}</section>`;
+  return `<section class="warning-box" role="alert"><h2>Two versions need your review.</h2><p>${state.value.conflict.rewound ? 'The service went back to an earlier version, as after restoring a backup. This phone still has the newer one.' : 'Your edits are safe on this device. Another device saved a newer revision.'} Review both before choosing what to keep.</p>${button('Review versions', 'review-conflict', 'secondary')}</section>`;
 }
 function chooseDay(date, scroll = false) {
   if (date < 10000101 || date > 99991231 || !Number.isInteger(date)) return;
@@ -680,12 +682,21 @@ function bindPage() {
     chooseDay(offsetDate(date, step), true);
   });
   document.querySelector('#budget-picker')?.addEventListener('change', (event) => {
-    if (state.value.pending.length || state.value.conflict) {
-      notify('Sync or resolve pending changes before switching households.');
+    const left = state.value.pending.length,
+      { name } = state.value.working;
+    if (state.value.conflict) {
+      notify('Review the two versions before switching households.');
       event.target.value = budget.id;
       return;
     }
-    openBudget(event.target.value).catch(fail);
+    openBudget(event.target.value)
+      .then(() => {
+        if (left)
+          notify(
+            `${left === 1 ? 'One change' : `${left} changes`} in ${name} ${left === 1 ? 'stays' : 'stay'} on this phone and will sync when you open it again.`
+          );
+      })
+      .catch(fail);
   });
   document.querySelector('.unpaid')?.addEventListener('toggle', (event) => {
     unpaidOpen = event.target.open;
@@ -733,6 +744,28 @@ async function finishCreation(request, current) {
   }
   return result;
 }
+// Someone removed from a household keeps the changes they made there and never sent, and can take them out.
+async function findLeftBehind(accountId) {
+  const found = [];
+  for (const id of await db.savedFor(accountId)) {
+    if (budgets.some((b) => b.id === id)) continue;
+    try {
+      const saved = await db.get(`state:${accountId}:${id}`);
+      if (saved.pending.length || saved.conflict)
+        found.push({ id, name: saved.working.name, count: saved.pending.length });
+    } catch {
+      // Without its key the record cannot be read. It stays on the phone untouched.
+    }
+  }
+  leftBehind = found;
+}
+const leftBehindMarkup = () =>
+  leftBehind
+    .map(
+      (left) =>
+        `<section class="warning-box"><h2>Unsent work for ${esc(left.name)}</h2><p>You can no longer open this household. ${left.count === 1 ? 'One change' : `${left.count} changes`} made on this phone never reached it.</p><div class="stack">${button('Export encrypted backup', 'export-left', 'secondary wide', `data-id="${esc(left.id)}"`)}${button('Remove from this phone', 'remove-left', 'quiet-button danger', `data-id="${esc(left.id)}"`)}</div></section>`
+    )
+    .join('');
 async function loadHousehold() {
   const epoch = ++contextEpoch,
     accountId = user.id;
@@ -743,6 +776,8 @@ async function loadHousehold() {
     pendingKey = `create-pending:${accountId}`;
   clearHousehold();
   budgets = [];
+  leftBehind = [];
+  let problem = '';
   try {
     let selection = await db.get(selectionKey);
     if (!current()) return;
@@ -750,18 +785,29 @@ async function loadHousehold() {
       const listed = (await api('/budgets')).budgets;
       if (!current()) return;
       budgets = checkedBudgets(listed);
+      await db.put(
+        `households:${accountId}`,
+        budgets.map(({ id, name, role, revision }) => ({ id, name, role, revision }))
+      );
       const pending = await db.get(pendingKey);
       if (!current()) return;
-      if (pending) {
-        const created = await finishCreation(pending, current);
-        if (!current()) return;
-        selection = pending.id;
-        await db.put(selectionKey, selection);
-        if (!current()) return;
-        await db.remove(pendingKey);
-        if (!current()) return;
-        if (!budgets.some((b) => b.id === selection)) budgets.push(created);
-      }
+      if (pending)
+        try {
+          const created = await finishCreation(pending, current);
+          if (!current()) return;
+          selection = pending.id;
+          await db.put(selectionKey, selection);
+          if (!current()) return;
+          await db.remove(pendingKey);
+          if (!current()) return;
+          if (!budgets.some((b) => b.id === selection)) budgets.push(created);
+        } catch (error) {
+          // A household the service will not create must not keep the others from opening.
+          if (!current()) return;
+          problem = `“${pending.name}” has not been created yet: ${error.message}`;
+        }
+      await findLeftBehind(accountId);
+      if (!current()) return;
     } catch (error) {
       if (!current()) return;
       // A service that answers with its own failure must not hide the budget saved on this phone.
@@ -770,13 +816,16 @@ async function loadHousehold() {
         if (!(error instanceof OfflineError)) syncError = error.message;
         return;
       }
-      const meta = await db.get(`budget:${accountId}:${selection}`);
+      const meta = await db.get(`budget:${accountId}:${selection}`),
+        others = (await db.get(`households:${accountId}`)) || [];
       if (!current() || !meta) return;
       if (meta.id !== selection)
         throw Error('The saved household could not be verified. Reconnect to select it again.');
-      budgets = checkedBudgets([meta]);
+      budgets = checkedBudgets([meta, ...others.filter((b) => b.id !== selection)]);
     }
     if (budgets.length) await openBudget(budgets.find((b) => b.id === selection)?.id || budgets[0].id, epoch);
+    if (problem && state) notify(problem);
+    else if (problem) syncError = problem;
   } catch (error) {
     if (current()) syncError = error.message;
   } finally {
@@ -924,6 +973,7 @@ async function synchronize() {
     }
     if (current()) lastSync = time;
     syncFailures = syncRetryAt = 0;
+    signInNeeded = false;
   };
   const stamp = () =>
     JSON.stringify([
@@ -942,27 +992,45 @@ async function synchronize() {
         sealSnapshot(snapshot, localKey, id, revision)
       );
       if (!current() || !request) return;
-      let accepted;
+      let accepted, conflict, earlier;
       try {
         accepted = await api(`/budgets/${id}/commits`, request);
       } catch (error) {
         if (!current()) return;
-        if (error.status !== 409 || error.code !== 'revision_conflict' || !error.current) throw error;
-        const remote = error.current,
-          snapshot = await readRemote(remote, localKey, id);
+        if (error.status === 409 && error.code === 'revision_conflict' && error.current)
+          conflict = error.current;
+        else if (error.status === 409 && error.code === 'operation_reused') {
+          // This edit got through before, but the phone lost its last save and sealed the edit again.
+          // It counts as accepted if the service still holds it; otherwise both versions need a review.
+          const stored = await api(`/budgets/${id}/history/${request.expectedRevision + 1}`).catch((e) => {
+            if (e.status === 404) return null;
+            throw e;
+          });
+          if (!current()) return;
+          earlier = stored?.operationId === request.operationId;
+          if (earlier) accepted = stored;
+          else conflict = await api(`/budgets/${id}`);
+        } else throw error;
+      }
+      if (!current()) return;
+      if (conflict) {
+        // Asking for a review now would make the open form unsaveable. The edit stays queued until it closes.
+        if (sheet.open && sheet.dirtyDraft) {
+          syncWaiting = true;
+          syncRetryAt = Date.now() + 15000;
+          return;
+        }
+        const snapshot = await readRemote(conflict, localKey, id);
         if (!current()) return;
-        if (remote.revision <= request.expectedRevision)
-          throw Error('The service returned an older budget. Your local changes are still here.');
-        await localState.receive({ ...remote, snapshot });
+        await localState.receive({ ...conflict, snapshot }, request.expectedRevision);
         if (current()) syncError = '';
         return;
       }
-      if (!current()) return;
       if (
         accepted.operationId !== request.operationId ||
         accepted.revision !== request.expectedRevision + 1 ||
-        accepted.payload?.iv !== request.payload.iv ||
-        accepted.payload?.data !== request.payload.data
+        (!earlier &&
+          (accepted.payload?.iv !== request.payload.iv || accepted.payload?.data !== request.payload.data))
       ) {
         throw Error('The service did not confirm this exact edit. Your changes are still queued.');
       }
@@ -997,15 +1065,11 @@ async function synchronize() {
         if (error.status !== 404) throw error;
       }
     }
-    const remote = await api(`/budgets/${id}`);
+    const known = localState.value.revision,
+      remote = await api(`/budgets/${id}`);
     if (!current() || sheet.open) return;
-    if (
-      remote?.id !== id ||
-      !Number.isSafeInteger(remote.revision) ||
-      remote.revision < localState.value.revision
-    ) {
-      throw Error('The service returned an older or invalid budget. Your local copy was kept.');
-    }
+    if (remote?.id !== id || !Number.isSafeInteger(remote.revision) || remote.revision < 1)
+      throw Error('The service returned an invalid budget. Your local copy was kept.');
     // Avoid decrypting and rewriting a large unchanged device queue every four seconds.
     // A manual sync still performs a complete end-to-end verification.
     if (
@@ -1023,25 +1087,33 @@ async function synchronize() {
     }
     const snapshot = await readRemote(remote, localKey, id);
     if (!current() || sheet.open) return;
-    await localState.receive({ ...remote, snapshot });
-    if (!current()) return;
+    await localState.receive({ ...remote, snapshot }, known);
+    if (!current() || localState.value.conflict) {
+      if (current()) syncError = '';
+      return;
+    }
     await db.put(metaKey, remote);
     if (!current()) return;
     budget = remote;
     syncError = '';
     await synced();
+    if (current() && page === 'activity' && !sheet.open) void loadActivity().catch(() => {});
   } catch (error) {
     // After a failed attempt the timer waits longer before the next one, up to a minute. An edit, Sync now,
     // reopening the app or the connection coming back still tries at once.
     syncFailures++;
-    syncRetryAt = Date.now() + Math.min(4000 * 2 ** syncFailures, 60000);
+    syncRetryAt =
+      Date.now() + Math.max(Math.min(4000 * 2 ** syncFailures, 60000), (error.retryAfter || 0) * 1000);
     if (current() && !(error instanceof OfflineError)) {
+      signInNeeded = error.status === 401;
       syncError =
-        error.status === 401
-          ? 'Your session expired. Your local work is safe. Sign in again to sync.'
-          : error.status === 404
-            ? 'Access is no longer available. Your pending work remains on this device. Export a backup for recovery.'
-            : error.message;
+        error.code === 'account_changed'
+          ? `This phone is now signed in to another account. Sign in as ${user.username} again to sync.`
+          : error.status === 401
+            ? 'Your session expired. Your local work is safe. Sign in again to sync.'
+            : error.status === 404
+              ? 'Access is no longer available. Your pending work remains on this device. Export a backup for recovery.'
+              : error.message;
     }
   } finally {
     if (syncBusy === localState) syncBusy = null;
@@ -1098,6 +1170,13 @@ async function undoEdit(id) {
   notify(result.ok ? 'Undone on this device' : result.message);
   if (result.ok) void synchronize();
 }
+// Only full names such as America/Toronto, which every device reads alike. Short ones like PST are not known on Windows.
+function timeZones() {
+  const own = Intl.DateTimeFormat().resolvedOptions().timeZone,
+    named = (zone) => zone === 'UTC' || /^[A-Za-z_]+\/[A-Za-z0-9_+\/-]+$/.test(zone),
+    known = Intl.supportedValuesOf?.('timeZone') || [];
+  return [...new Set([own, ...known, 'UTC'])].filter(named).sort();
+}
 async function createBudget() {
   const epoch = contextEpoch,
     accountId = user.id,
@@ -1106,15 +1185,20 @@ async function createBudget() {
   const pending = await db.get(pendingKey);
   if (!current()) return;
   if (pending) {
-    notify(
-      'A household creation is awaiting acknowledgement. Reconnect to recover it before starting another.'
+    modal(
+      'Finish the last household first',
+      `<p class="lead">“${esc(pending.name)}” was started on this phone, but the service has not confirmed it.</p><div class="stack">${button('Try again', 'retry-create', 'primary wide')}${button('Drop it', 'abandon-create', 'quiet-button danger')}</div>`
     );
-    await loadHousehold();
     return;
   }
   modal(
     'Start your household',
-    `<form><label>Household name<input name="name" required maxlength="100" placeholder="Our household"></label><label>Household time zone<input name="timeZone" required value="${esc(Intl.DateTimeFormat().resolvedOptions().timeZone)}"><small>All devices use this zone for “today”.</small></label><label>Household passcode<input name="passcode" type="password" required autocomplete="new-password" minlength="8"><small>Three or more unrelated words. Every member uses it to unlock on a new device.</small></label><label>Confirm passcode<input name="confirm" type="password" required autocomplete="new-password" minlength="8"></label>${footer('Create recovery key')}</form>`,
+    `<form><label>Household name<input name="name" required maxlength="100" placeholder="Our household"></label><label>Household time zone<select name="timeZone" required>${timeZones()
+      .map(
+        (zone) =>
+          `<option ${zone === Intl.DateTimeFormat().resolvedOptions().timeZone ? 'selected' : ''}>${esc(zone)}</option>`
+      )
+      .join('')}</select><small>All devices use this zone for “today”.</small></label><label>Household passcode<input name="passcode" type="password" required autocomplete="new-password" minlength="8"><small>Three or more unrelated words. Every member uses it to unlock on a new device.</small></label><label>Confirm passcode<input name="confirm" type="password" required autocomplete="new-password" minlength="8"></label>${footer('Create recovery key')}</form>`,
     async (data) => {
       if (!current()) return;
       const passcode = data.get('passcode').trim();
@@ -1707,49 +1791,70 @@ async function reviewHistory(revision) {
   showChanges('history-changes', 'Changes if restored', context.state.value.working, snapshot);
 }
 function reviewConflict() {
-  const v = state.value;
+  const v = state.value,
+    { rewound } = v.conflict,
+    edits = v.pending.length;
   modal(
     'Review both versions',
-    `<p class="lead">Another device saved revision ${v.conflict.revision} while you were editing. Here’s what changed since revision ${v.revision}.</p>
+    `<p class="lead">${rewound ? `The service now holds an earlier or different revision ${v.conflict.revision}, as after restoring a backup. This phone has revision ${v.revision}${edits ? ' and your unsent edits' : ''}.` : `Another device saved revision ${v.conflict.revision} while you were editing. Here’s what changed since revision ${v.revision}.`}</p>
   <section id="local-changes"></section>
   <section id="remote-changes"></section>
-  <p class="help">Reapply keeps unrelated household changes. Where you both edited the same entry, your edit may replace the other person’s changes. Export your work first if you want a separate copy.</p>
-  <p class="form-error" role="alert"></p><div class="stack">${button('Export my pending work first', 'backup', 'secondary wide')}${button('Reapply my edits to current household', 'reapply', 'primary wide')}${button('Use household version & discard local edits', 'discard', 'quiet-button danger')}</div>`
+  <p class="help">${rewound ? 'Sending this phone’s version replaces what the service holds, including anything others saved after the restore. ' : ''}${edits ? 'Reapply keeps unrelated household changes. Where you both edited the same entry, your edit may replace the other person’s changes.  ' : ''}Export your work first if you want a separate copy.</p>
+  <p class="form-error" role="alert"></p><div class="stack">${button(edits ? 'Export my pending work first' : 'Export this phone’s version first', 'backup', 'secondary wide')}${rewound ? button('Send this phone’s version to the household', 'keep-local', 'primary wide') : ''}${edits ? button('Reapply my edits to current household', 'reapply', rewound ? 'secondary wide' : 'primary wide') : ''}${button(edits ? 'Use household version & discard local edits' : 'Use household version', 'discard', 'quiet-button danger')}</div>`
   );
   showChanges('local-changes', 'Your changes', v.baseline, v.working, v.conflict.snapshot);
   showChanges('remote-changes', 'Household changes', v.baseline, v.conflict.snapshot, v.working);
 }
-async function reapplyConflict() {
+async function reapplyConflict(skip = false) {
   const context = captureDocument();
   try {
     if (context.state.value.pending.some((p) => p.commands.some((c) => c.replaceSnapshot)))
       throw Error(
         'A full snapshot restore cannot be merged safely. Export the local version, keep the current household, then review the backup restore again.'
       );
-    const { skipped } = await context.state.reapply(async (snapshot, entry) => {
-      if (!context.current()) throw Error('The active household changed. Reopen conflict review.');
-      const next = engine({
-        action: 'apply',
-        snapshot,
-        today: context.today,
-        command: entry.command,
-        operationId: entry.operationId
-      });
-      assertSyncSnapshot(next, context.id);
-      return next;
-    });
+    const { skipped, failed } = await context.state.reapply(
+      async (snapshot, entry) => {
+        if (!context.current())
+          throw Object.assign(Error('The active household changed. Reopen conflict review.'), {
+            fatal: true
+          });
+        const next = engine({
+          action: 'apply',
+          snapshot,
+          today: context.today,
+          command: entry.command,
+          operationId: entry.operationId
+        });
+        assertSyncSnapshot(next, context.id);
+        return next;
+      },
+      undefined,
+      { skip }
+    );
     if (!context.current()) return;
     sheet.close();
     render();
     notify(
-      skipped.length
-        ? 'An undo was left out because that entry had changed. Your other edits are saved locally.'
-        : 'Reviewed edits saved locally · pending sync'
+      failed.length
+        ? `${failed.length === 1 ? 'One edit was' : `${failed.length} edits were`} left out. Your other edits are saved locally.`
+        : skipped.length
+          ? 'An undo was left out because that entry had changed. Your other edits are saved locally.'
+          : 'Reviewed edits saved locally · pending sync'
     );
     void synchronize();
   } catch (error) {
     if (context.current()) {
       const message = sheet.querySelector('.form-error');
+      if (sheet.open && message && error.failed && !skip) {
+        const count = error.failed.length;
+        sheet.querySelector('.not-applied')?.remove();
+        message.insertAdjacentHTML(
+          'beforebegin',
+          `<section class="warning-box not-applied" role="alert" tabindex="-1"><strong>${count === 1 ? 'One of your edits no longer applies' : `${count} of your edits no longer apply`}</strong><ul>${error.failed.map((f) => `<li>${esc([f.name, f.summary].filter(Boolean).join(' · '))}: ${esc(f.reason)}</li>`).join('')}</ul>${button(context.state.value.pending.flatMap((p) => p.commands).length > count ? 'Leave out and reapply the others' : 'Leave out', 'reapply-rest', 'secondary wide')}</section>`
+        );
+        sheet.querySelector('.not-applied').scrollIntoView({ block: 'nearest' });
+        return;
+      }
       if (sheet.open && message) message.textContent = error.message;
       else notify(error.message);
     }
@@ -2099,7 +2204,70 @@ const actions = {
   'copy-code': copyCode,
   'export-bgt': exportBudget,
   'review-conflict': reviewConflict,
-  reapply: reapplyConflict,
+  reapply: () => reapplyConflict(),
+  'reapply-rest': () => reapplyConflict(true),
+  'keep-local': async () => {
+    if (!confirm('Replace what the service holds with this phone’s version, for everyone?')) return;
+    await state.keepLocal();
+    sheet.close();
+    render();
+    void synchronize();
+  },
+  abandon: () => {
+    const context = captureDocument(),
+      count = context.state.value.pending.length;
+    modal(
+      'Discard unsent changes?',
+      `<form><p class="lead">${count === 1 ? 'One change' : `${count} changes`} made on this phone will be removed, and the budget goes back to the last version shared with the household.</p>${button('Export encrypted backup first', 'backup', 'secondary wide', 'type="button"')}${footer('Discard unsent changes')}</form>`,
+      async () => {
+        await context.state.abandon();
+        if (!context.current()) return;
+        syncError = '';
+        syncRetryAt = 0;
+        sheet.close();
+        render();
+        notify('Unsent changes discarded.');
+        void synchronize();
+      }
+    );
+  },
+  'export-left': async (element) => {
+    const { id } = element.dataset,
+      name = `${user.id}:${id}`,
+      saved = await db.get(`state:${name}`);
+    await download(`budget-${id}-unsent.json`, await makeBackup(saved, await db.get(`key:${name}`), id));
+    notify('Encrypted backup exported. Keep the household’s recovery key with it.');
+  },
+  'remove-left': async (element) => {
+    const { id } = element.dataset,
+      name = `${user.id}:${id}`;
+    if (!confirm('Remove this unsent work from the phone? Export it first if you may need it.')) return;
+    await db.remove(`state:${name}`);
+    leftBehind = leftBehind.filter((left) => left.id !== id);
+    render();
+  },
+  password: () =>
+    modal(
+      'Change password',
+      `<form><p class="lead">This is the password for ${esc(user.username)}, not the household passcode. Your other devices will need to sign in again.</p><label>Current password<input type="password" name="current" required maxlength="256" autocomplete="current-password"></label><label>New password<input type="password" name="password" required minlength="12" maxlength="256" autocomplete="new-password"><small>At least 12 characters.</small></label><label>Confirm new password<input type="password" name="confirm" required maxlength="256" autocomplete="new-password"></label>${footer('Change password')}</form>`,
+      async (data) => {
+        if (data.get('password') !== data.get('confirm')) throw Error('The two new passwords do not match.');
+        try {
+          await api('/password', { current: data.get('current'), password: data.get('password') });
+        } catch (error) {
+          if (error.status !== 404) throw error;
+          throw Error('This service must be updated before passwords can be changed here.');
+        }
+        sheet.close();
+        notify('Password changed. Other devices were signed out.');
+      }
+    ),
+  'retry-create': loadHousehold,
+  'abandon-create': async () => {
+    await db.remove(`create-pending:${user.id}`);
+    sheet.close();
+    notify('The unfinished household was dropped.');
+  },
   discard: async () => {
     if (
       !confirm(
@@ -2240,6 +2408,11 @@ sheet.addEventListener('close', () => {
   dialogTrigger = null;
   refreshToday();
   showUpdate();
+  if (syncWaiting) {
+    syncWaiting = false;
+    syncRetryAt = 0;
+    void synchronize();
+  }
 });
 window.addEventListener('beforeunload', (event) => {
   if (state?.value.pending.length || (sheet.open && sheet.dirtyDraft?.())) {

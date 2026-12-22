@@ -80,10 +80,12 @@ pub struct SharedDocument {
     pub role: String,
     pub last_sync: String,
 }
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ServiceError {
     pub status: u16,
     pub message: String,
+    /// Seconds the service, or a proxy in front of it, asked to be left alone. Zero when it did not say.
+    pub retry_after: u64,
     pub current: Option<Box<Remote>>,
 }
 impl std::fmt::Display for ServiceError {
@@ -93,9 +95,8 @@ impl std::fmt::Display for ServiceError {
 }
 fn local_error(message: impl Into<String>) -> ServiceError {
     ServiceError {
-        status: 0,
         message: message.into(),
-        current: None,
+        ..Default::default()
     }
 }
 
@@ -180,6 +181,11 @@ impl Api {
             local_error("Could not reach the sync service. Your pending changes remain on this device.")
         })?;
         let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+            .unwrap_or(0);
         let mut bytes = Vec::new();
         response
             .take(12 * 1024 * 1024 + 1)
@@ -196,6 +202,7 @@ impl Api {
                 return Err(ServiceError {
                     status,
                     message: format!("The sync service answered with an error ({status}). Try again shortly."),
+                    retry_after,
                     current: None,
                 })
             }
@@ -204,6 +211,7 @@ impl Api {
         if !(200..300).contains(&status) {
             return Err(ServiceError {
                 status,
+                retry_after,
                 message: value
                     .pointer("/error/message")
                     .and_then(Value::as_str)
@@ -269,12 +277,12 @@ impl Api {
         serde_json::from_value(self.request("GET", &format!("/api/budgets/{id}/revision"), None)?).map_err(|_| ServiceError {
             status: 404,
             message: "Invalid shared-budget revision response.".into(),
-            current: None,
+            ..Default::default()
         })
     }
-    /// The full snapshot when the service's revision differs from `known`; `None` when it is the same.
-    pub fn remote_if_changed(&self,id:&str,known:u64)->Result<Option<Remote>,ServiceError>{
-        if snapshot_needed(id,known,self.revision(id))?{self.remote(id).map(Some)}else{Ok(None)}
+    /// The full snapshot when the service's version differs from the one known here; `None` when it is the same.
+    pub fn remote_if_changed(&self,id:&str,known:u64,saved_at:&str)->Result<Option<Remote>,ServiceError>{
+        if snapshot_needed(id,known,saved_at,self.revision(id))?{self.remote(id).map(Some)}else{Ok(None)}
     }
     /// The household's passcode wrap, or `None` when it has no passcode yet.
     pub fn passcode_slot(&self, id: &str) -> Result<Option<budget_core::passcode::PasscodeSlot>, ServiceError> {
@@ -316,16 +324,18 @@ impl Api {
     }
 }
 /// Whether a poll must download the full snapshot after asking for the revision alone. Only the
-/// same revision of the same household skips it. A service without the revision route answers 404 and
+/// same revision of the same household, saved at the same moment, skips it: a service restored from a
+/// backup reaches the same number again with other contents. A service without the revision route answers 404 and
 /// gets the full fetch instead. Any other failure would only repeat there: the connection, the session
 /// or the service's own limit is the problem, so it is reported as it is.
 pub fn snapshot_needed(
     id: &str,
     known: u64,
+    saved_at: &str,
     probe: Result<RevisionInfo, ServiceError>,
 ) -> Result<bool, ServiceError> {
     match probe {
-        Ok(info) => Ok(info.id != id || info.revision != known),
+        Ok(info) => Ok(info.id != id || info.revision != known || info.updated_at != saved_at),
         Err(error) if error.status == 404 => Ok(true),
         Err(error) => Err(error),
     }
@@ -533,6 +543,8 @@ impl SharedDocument {
         if snapshot.id != self.working.id {
             return Err("Cannot replace a shared budget with another budget.".into());
         }
+        // An edit the other devices could not open would lock everyone out of the household.
+        budget_core::sharing::check_history(&self.working, &snapshot, household_today(&snapshot.time_zone)?)?;
         encode_snapshot(&snapshot)?;
         self.pending.push(Pending {
             operation_id: uuid::Uuid::new_v4().to_string(),
@@ -551,7 +563,7 @@ impl SharedDocument {
         };
         if first.request.is_none() {
             first.request = Some(
-                json!({"operationId":first.operation_id,"expectedRevision":self.revision,"payload":seal(&first.snapshot,&self.recovery_key,self.revision+1)?,"summary":"Updated shared budget"}),
+                json!({"operationId":first.operation_id,"expectedRevision":self.revision,"expectedUpdatedAt":self.last_sync,"payload":seal(&first.snapshot,&self.recovery_key,self.revision+1)?,"summary":"Updated shared budget"}),
             );
         }
         Ok(first.request.clone())
@@ -580,17 +592,40 @@ impl SharedDocument {
         }
         Ok(())
     }
+    /// Whether this is another version than the one this device last shared. The number alone does not
+    /// say so: a service restored from a backup counts through the same revisions again.
+    pub fn differs(&self, revision: u64, saved_at: &str) -> bool {
+        revision != self.revision || saved_at != self.last_sync
+    }
+    /// The waiting conflict is not a newer version but an earlier or different one, as after the
+    /// service was restored from a backup. Nothing may be dropped here without asking.
+    pub fn rewound(&self) -> bool {
+        self.conflict.as_ref().is_some_and(|c| c.revision <= self.revision)
+    }
     pub fn receive(&mut self, remote: Remote) -> Result<bool, String> {
         if remote.id != self.working.id {
             return Err("This update belongs to a different household.".into());
         }
-        if remote.revision <= self.revision
-            || self.conflict.as_ref().is_some_and(|c| c.revision >= remote.revision)
+        if !self.differs(remote.revision, &remote.updated_at)
+            || self
+                .conflict
+                .as_ref()
+                .is_some_and(|c| c.revision == remote.revision && c.updated_at == remote.updated_at)
         {
             return Ok(false);
         }
         let snapshot = unlock(&remote, &self.recovery_key)?;
-        if !self.pending.is_empty() {
+        if remote.revision == self.revision && snapshot == as_sealed(&self.baseline)? {
+            // The same contents under a new time. A request that names the old one would be refused.
+            self.last_sync = remote.updated_at;
+            self.role = remote.role;
+            self.conflict = None;
+            if let Some(first) = self.pending.first_mut() {
+                first.request = None;
+            }
+            return Ok(false);
+        }
+        if !self.pending.is_empty() || remote.revision <= self.revision {
             self.conflict = Some(remote);
             return Ok(false);
         }
@@ -609,9 +644,32 @@ impl SharedDocument {
         } else {
             current.clone()
         };
+        self.adopt(remote, current, merged)
+    }
+    /// Put this device's whole version on top of what the service holds. For a service that went back
+    /// to a backup: reapplying only the unsent edits would leave out what it lost.
+    pub fn keep_whole(&mut self) -> Result<(), String> {
+        let remote = self.conflict.clone().ok_or("There is no conflict to review.")?;
+        let current = unlock(&remote, &self.recovery_key)?;
+        self.adopt(remote, current, self.working.clone())
+    }
+    /// Go back to the last version shared with the household, dropping what was never sent.
+    pub fn abandon(&mut self) {
+        self.pending.clear();
+        self.working = self.baseline.clone();
+    }
+    /// What this device would lose by taking the shared version: the version its changes started from.
+    pub fn discard_base(&self) -> Result<Snapshot, String> {
+        match &self.conflict {
+            Some(remote) if self.rewound() => unlock(remote, &self.recovery_key),
+            _ => Ok(self.baseline.clone()),
+        }
+    }
+    fn adopt(&mut self, remote: Remote, current: Snapshot, merged: Snapshot) -> Result<(), String> {
         // Combining two valid device snapshots can exceed the transport limit. Preserve the
         // unresolved local queue and both versions if that merged result cannot be synchronized.
         encode_snapshot(&merged)?;
+        budget_core::sharing::check_history(&self.working, &merged, household_today(&merged.time_zone)?)?;
         self.revision = remote.revision;
         self.baseline = current.clone();
         self.working = current;
@@ -887,7 +945,8 @@ fn validate_device(doc: &mut SharedDocument) -> Result<(), String> {
         return Err(INVALID.into());
     }
     if let Some(remote) = &doc.conflict {
-        if remote.id != *id || remote.revision <= doc.revision || doc.pending.is_empty() {
+        // Nothing is waiting only when the service went back to an earlier version.
+        if remote.id != *id || (doc.pending.is_empty() && !doc.rewound()) {
             return Err(INVALID.into());
         }
         unlock(remote, &doc.recovery_key)?;
@@ -1345,6 +1404,60 @@ mod tests {
         assert_eq!(d.pending.len(), 1);
     }
     #[test]
+    fn a_service_restored_from_a_backup_is_reviewed_and_never_silently_followed() {
+        let s = fixture();
+        let key = generate_recovery_key();
+        let named = |name: &str, revision: u64, saved_at: &str| {
+            let mut snapshot = s.clone();
+            snapshot.name = name.into();
+            Remote { updated_at: saved_at.into(), ..remote(&snapshot, &key, revision) }
+        };
+        let open = || SharedDocument::open(connection(), key.clone(), named("Newest", 3, "t3")).unwrap();
+        // Behind, or the same number with other contents: both wait for a choice, with nothing unsent.
+        for back in [named("Earlier", 2, "t2"), named("Someone else after the restore", 3, "t9")] {
+            let mut d = open();
+            assert!(!d.receive(back.clone()).unwrap());
+            assert!(d.rewound() && d.pending.is_empty() && d.working.name == "Newest");
+            assert!(d.prepare().unwrap().is_none());
+            validate_device(&mut d.clone()).expect("the waiting review survives a restart");
+            assert_eq!(d.discard_base().unwrap().name, back.name, "a discarded copy can bring back all of it");
+            let mut whole = d.clone();
+            whole.keep_whole().unwrap();
+            assert_eq!((whole.revision, whole.working.name.as_str(), whole.pending.len()), (back.revision, "Newest", 1));
+            let request = whole.prepare().unwrap().unwrap();
+            assert_eq!(request["expectedRevision"], back.revision);
+            assert_eq!(request["expectedUpdatedAt"], back.updated_at.as_str());
+            d.resolve(false).unwrap();
+            assert_eq!((d.revision, d.working.name.as_str(), d.pending.len()), (back.revision, back.name.as_str(), 0));
+        }
+        // The same contents saved at another moment need no review, but the sealed request is out of date.
+        let mut d = open();
+        let mut mine = d.working.clone();
+        mine.notes = "mine".into();
+        d.capture(mine).unwrap();
+        d.prepare().unwrap();
+        assert!(!d.receive(named("Newest", 3, "t8")).unwrap());
+        assert!(d.conflict.is_none() && d.pending[0].request.is_none());
+        assert_eq!(d.prepare().unwrap().unwrap()["expectedUpdatedAt"], "t8");
+        d.abandon();
+        assert!(d.pending.is_empty() && d.working == d.baseline);
+    }
+    #[test]
+    fn an_edit_no_device_could_open_again_is_refused() {
+        let s = fixture();
+        let key = generate_recovery_key();
+        let mut d = SharedDocument::open(connection(), key.clone(), remote(&s, &key, 1)).unwrap();
+        let mut wrong = s.clone();
+        wrong.payments.push(SharedPayment { id: "fixture-payment".into(), payment: budget_core::Payment::new(10260101) });
+        wrong.payments[0].payment.id = 1;
+        wrong.payments[0].payment.description = "Rent".into();
+        wrong.payments[0].payment.amount = -10.0;
+        wrong.next_id = 2;
+        let message = d.capture(wrong).unwrap_err();
+        assert!(message.contains("Check the year"), "{message}");
+        assert!(d.pending.is_empty() && d.working == s);
+    }
+    #[test]
     fn a_conflict_refuses_new_edits_but_not_a_save_with_nothing_new() {
         let s = fixture();
         let key = generate_recovery_key();
@@ -1489,14 +1602,15 @@ mod tests {
     fn an_idle_poll_downloads_the_snapshot_only_when_the_revision_differs() {
         let id = "94dc206f-8f43-4e28-941b-a9bd4c4847da";
         let probe = |revision: u64| Ok(RevisionInfo { id: id.into(), revision, updated_at: "fixture".into() });
-        assert!(!snapshot_needed(id, 3, probe(3)).unwrap(), "the same revision needs no download");
-        assert!(snapshot_needed(id, 3, probe(4)).unwrap(), "a newer revision is downloaded");
-        assert!(snapshot_needed(id, 3, probe(2)).unwrap(), "an older revision is downloaded and judged as before");
+        assert!(!snapshot_needed(id, 3, "fixture", probe(3)).unwrap(), "the same revision needs no download");
+        assert!(snapshot_needed(id, 3, "fixture", probe(4)).unwrap(), "a newer revision is downloaded");
+        assert!(snapshot_needed(id, 3, "fixture", probe(2)).unwrap(), "an older revision is downloaded for review");
+        assert!(snapshot_needed(id, 3, "before the restore", probe(3)).unwrap(), "the same number saved at another time is another version");
         let other = Ok(RevisionInfo { id: "0f7f4b52-5e2a-4b8c-9a39-2f4d2b8e7c11".into(), revision: 3, updated_at: "fixture".into() });
-        assert!(snapshot_needed(id, 3, other).unwrap(), "another household's revision proves nothing");
-        let failed = |status: u16| Err(ServiceError { status, message: "fixture".into(), current: None });
-        assert!(snapshot_needed(id, 3, failed(404)).unwrap(), "a service without the route gets the full fetch");
-        for status in [0, 401, 429, 500, 503] { assert_eq!(snapshot_needed(id, 3, failed(status)).unwrap_err().status, status, "{status} is reported, not asked again"); }
+        assert!(snapshot_needed(id, 3, "fixture", other).unwrap(), "another household's revision proves nothing");
+        let failed = |status: u16| Err(ServiceError { status, message: "fixture".into(), ..Default::default() });
+        assert!(snapshot_needed(id, 3, "fixture", failed(404)).unwrap(), "a service without the route gets the full fetch");
+        for status in [0, 401, 429, 500, 503] { assert_eq!(snapshot_needed(id, 3, "fixture", failed(status)).unwrap_err().status, status, "{status} is reported, not asked again"); }
     }
     /// Answers each connection in turn with the next fixture response and returns the request lines.
     fn fixture_service(responses: Vec<(&'static str, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
@@ -1527,11 +1641,11 @@ mod tests {
         ]);
         let mut connection = connection(); connection.server = origin;
         let api = Api::new(connection).unwrap();
-        assert!(api.remote_if_changed(&id, 3).unwrap().is_none(), "an unchanged household downloads nothing");
-        assert_eq!(api.remote_if_changed(&id, 3).unwrap().unwrap().revision, 4);
-        assert_eq!(api.remote_if_changed(&id, 3).unwrap().unwrap().revision, 4, "a service without the route still syncs");
-        assert_eq!(api.remote_if_changed(&id, 3).unwrap().unwrap().revision, 4, "an unreadable revision still syncs");
-        assert_eq!(api.remote_if_changed(&id, 3).unwrap_err().status, 401);
+        assert!(api.remote_if_changed(&id, 3, "fixture").unwrap().is_none(), "an unchanged household downloads nothing");
+        assert_eq!(api.remote_if_changed(&id, 3, "fixture").unwrap().unwrap().revision, 4);
+        assert_eq!(api.remote_if_changed(&id, 3, "fixture").unwrap().unwrap().revision, 4, "a service without the route still syncs");
+        assert_eq!(api.remote_if_changed(&id, 3, "fixture").unwrap().unwrap().revision, 4, "an unreadable revision still syncs");
+        assert_eq!(api.remote_if_changed(&id, 3, "fixture").unwrap_err().status, 401);
         let revision_line = format!("GET /api/budgets/{id}/revision HTTP/1.1"); let full_line = format!("GET /api/budgets/{id} HTTP/1.1");
         assert_eq!(server.join().unwrap(), vec![revision_line.clone(), revision_line.clone(), full_line.clone(), revision_line.clone(), full_line.clone(), revision_line.clone(), full_line, revision_line]);
     }
@@ -1556,7 +1670,7 @@ mod tests {
             );
         };
         same(&remote);
-        assert!(api.remote_if_changed(&id, remote.revision).unwrap().is_none());
+        assert!(api.remote_if_changed(&id, remote.revision, &remote.updated_at).unwrap().is_none());
         let mut document = SharedDocument::open(connection, key, remote).unwrap();
         assert!(document
             .working
@@ -1585,9 +1699,9 @@ mod tests {
         let latest = api.remote(&id).unwrap();
         same(&latest);
         assert_eq!(latest.revision, document.revision);
-        assert!(api.remote_if_changed(&id, document.revision).unwrap().is_none());
+        assert!(api.remote_if_changed(&id, document.revision, &document.last_sync).unwrap().is_none());
         assert_eq!(
-            api.remote_if_changed(&id, document.revision - 1).unwrap().unwrap().revision,
+            api.remote_if_changed(&id, document.revision - 1, &document.last_sync).unwrap().unwrap().revision,
             document.revision
         );
     }
