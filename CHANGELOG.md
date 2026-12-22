@@ -9,7 +9,7 @@ A full review of the Windows app, the phone app, the sync service and the shared
 - **End a payment.** Right-click a transaction and choose **End payment after this date…** to stop a payment and keep its history. On the phone, Delete offers "this date and later". Payments that have run out are marked **Ended** and have their own filter.
 - **Balances and warnings.** Click a day's balance to set it. **View → Low balance warning…** sets the limit below which a day is marked.
 - **Exact filters.** Filtering by a payment or category from a menu finds only that name, not every name that contains it. Disabled payments no longer count in a search total, and Money in and Money out add up the same way as on the phone.
-- **Reports.** Differences have the same sign in both columns, long names wrap in the printed calendar instead of widening it, and a month is no longer split over two pages.
+- **Reports.** Differences have the same sign in both columns, the printed calendar is landscape, a long name no longer pushes Friday and Saturday off the page, and a month that fits on one page is no longer split over two.
 - **A phone form that says what it will do.** Before saving, the form lists the dates that move, appear or go. An amount you type applies to the date you opened, a one-time entry is edited as a whole, a corrected entry moved to another date counts once, and amounts accept thousands commas. Messages appear in the form instead of behind it.
 - **More on the phone's Today.** It shows when the balance was last set, with Update beside it, and lists recent bills nobody has marked paid. Days that close below zero are tinted.
 - **Phone settings and navigation.** The app follows the phone's dark setting, Back moves between tabs, and Settings has Change password and a list of waiting invitations.
@@ -17,6 +17,7 @@ A full review of the Windows app, the phone app, the sync service and the shared
 - **After a service backup is restored,** devices with a newer version ask which one everyone should have. Before, sync could stop with an error or replace other people's changes.
 - **Mistyped years are caught.** An edit that would make a shared budget impossible to open, such as a start date in 1026, is refused.
 - **Sync service.** It stores each budget once instead of twice, counts only failed sign-ins toward the limit, supports a reverse proxy of your own (`BUDGET_TRUSTED_PROXY=forwarded-for`), and its health check looks at the database. Back up the database before updating: the first start shrinks older records.
+- **Command line.** `budget-gui.exe --help` lists the options. Before, it opened the last budget instead.
 - **Releases.** The archive script refuses a branch that lacks published fixes, and one command runs every release check.
 
 ## [0.13.0] - 2026-12-15
