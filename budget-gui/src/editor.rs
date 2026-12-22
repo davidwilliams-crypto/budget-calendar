@@ -148,6 +148,8 @@ pub struct PaymentEditor {
     split_date: Option<i32>,
     /// Shown once an amount or schedule change needs the from-this-date-or-all choice.
     scope: Option<ChangeScope>,
+    /// The fields as first shown, to tell whether closing the editor would lose anything.
+    opened: Option<String>,
 }
 
 impl PaymentEditor {
@@ -187,9 +189,19 @@ impl PaymentEditor {
             no_weekends: payment.is_no_weekends(), early_pay: payment.is_early_pay(), tentative: payment.is_tentative(),
             reminder: payment.is_reminder(), sticky: payment.is_sticky(), grace: payment.grace_period_days.to_string(),
             amount_seed, loan_seed, error: None, confirm_past: None, notice: None, focus_description: true,
-            opened_from: None, split_date: None, scope: None,
+            opened_from: None, split_date: None, scope: None, opened: None,
         }
     }
+
+    fn fields(&self) -> String {
+        format!("{:?}", (
+            (&self.description, &self.amount, self.amount_kind == AmountKind::Expense, &self.category, &self.start_date, self.recurrence.label()),
+            (&self.frequency, self.end_mode, &self.end_date, &self.count, &self.loan_amount, self.enabled),
+            (self.no_weekends, self.early_pay, self.tentative, self.reminder, self.sticky, &self.grace)))
+    }
+
+    /// Something was typed or chosen that closing the editor would lose.
+    pub fn is_changed(&self) -> bool { self.opened.as_ref().is_some_and(|opened| *opened != self.fields()) }
 
     /// Edit `payment` as opened from its calendar occurrence on `date` ("Edit whole payment" on a
     /// transaction); `None` (the Payments page) edits every occurrence.
@@ -250,12 +262,7 @@ impl PaymentEditor {
             return Err(SAME_CATEGORY_ERROR.into());
         }
         let except = self.payment_id.and_then(|id| db.get_by_id(id));
-        if !db.is_valid_description(&p.description, except) {
-            return Err("Description is already used as a category.".into());
-        }
-        if !db.is_valid_category(p.category.as_deref(), except) {
-            return Err("Category is reserved or already used as a payment description.".into());
-        }
+        budget_core::commands::check_names(db, &p, except)?;
         p.start_date = parse_iso_date(&self.start_date).map_err(|e| format!("Start date: {e}"))?;
         p.freq_type = self.recurrence.freq_type(p.freq_type);
         // The engine emits the start date itself as the first "last weekday" payment, so a start
@@ -372,6 +379,7 @@ impl PaymentEditor {
     /// `sunday_first` lays out the date pickers like the calendar grid; `today` decides whether
     /// an edit rewrites past occurrences and needs confirming.
     pub fn show(&mut self, ctx: &egui::Context, t: &Tokens, db: &BudgetDb, sunday_first: bool, today: i32) -> PaymentAction {
+        if self.opened.is_none() { self.opened = Some(self.fields()); }
         if dialog_escape(ctx) { return PaymentAction::Cancel; }
         let mut action = PaymentAction::None;
         let mut enter = false;
@@ -538,6 +546,8 @@ pub struct TransactionEditor {
     error: Option<String>,
     focus_amount: bool,
     guard: ClickGuard,
+    /// The fields as first shown, to tell whether closing the editor would lose anything.
+    opened: Option<String>,
 }
 impl TransactionEditor {
     pub fn set_error(&mut self, error: String) { self.error = Some(error); }
@@ -548,8 +558,11 @@ impl TransactionEditor {
             loan_payment: payment.end_mode() == END_MODE_LOAN_PAID,
             tentative_payment: payment.is_tentative(),
             note: payment.get_note(date).unwrap_or_default(), flag: payment.get_flag(date),
-            scope: TransactionScope::Occurrence, error: None, focus_amount: true, guard: ClickGuard::default() }
+            scope: TransactionScope::Occurrence, error: None, focus_amount: true, guard: ClickGuard::default(), opened: None }
     }
+    fn fields(&self) -> String { format!("{:?}", (&self.amount, self.amount_kind == AmountKind::Expense, &self.note, self.flag, self.scope == TransactionScope::Future)) }
+    /// Something was typed or chosen that closing the editor would lose.
+    pub fn is_changed(&self) -> bool { self.opened.as_ref().is_some_and(|opened| *opened != self.fields()) }
     fn values(&self) -> Result<(f64, String, char), String> {
         let amount = if self.amount == self.amount_seed {
             if self.amount_kind == AmountKind::from_amount(self.seed_value) { self.seed_value } else { -self.seed_value }
@@ -558,6 +571,7 @@ impl TransactionEditor {
         Ok((amount, self.note.clone(), self.flag))
     }
     pub fn show(&mut self, ctx: &egui::Context, t: &Tokens) -> TransactionAction {
+        if self.opened.is_none() { self.opened = Some(self.fields()); }
         if dialog_escape(ctx) { return TransactionAction::Cancel; }
         let mut action = TransactionAction::None;
         let mut enter = false;
@@ -829,6 +843,8 @@ fn date_field(ui: &mut egui::Ui, label: &str, id: &str, value: &mut String, pick
             if let Some(date) = date_picker(ui, picker, value, today, t) {
                 *value = sdate(date);
                 egui::Popup::close_id(ui.ctx(), popup_id);
+                // The chosen day's button is gone: the keyboard carries on from the date it filled in.
+                button.request_focus();
             }
         }
     });
@@ -895,6 +911,8 @@ fn looks_like_formula(text: &str) -> bool {
 /// The result is rounded to cents as the original's amount box is (it reformats to two decimals
 /// before reading the value), so `10/3` is stored as 3.33 and months add up to the balance shown.
 pub(crate) fn parse_amount(text: &str, label: &str) -> Result<f64, String> {
+    // The app itself prints a true minus sign, so an amount copied from it must be accepted.
+    let text = &*text.replace('\u{2212}', "-");
     let value = match parse_plain_amount(text, label) {
         Ok(v) => v,
         Err(_) if looks_like_formula(text) => {

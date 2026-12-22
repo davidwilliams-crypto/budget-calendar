@@ -271,6 +271,8 @@ pub enum Action {
     /// Mark one occurrence paid, or clear its status, without opening the transaction dialog.
     SetFlag { id: i32, date: i32, amount: f64, flag: char },
     DeleteTransaction { id: i32, date: i32 },
+    /// Stop the payment after its transaction on `date`; earlier ones stay.
+    EndPayment { id: i32, date: i32 },
     MoveTransaction { id: i32, from: i32, to: i32, amount: f64 },
     EditBalance(i32),
     /// Bring back a deleted or moved-away occurrence (05 §1.5 item 5).
@@ -518,14 +520,15 @@ fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, corner: Co
             }
         }
         fp.galley(Pos2::new(amount_left, cy - amount.size().y / 2.0), amount, fg);
-        // The strip opens a context menu (Edit balance), so it advertises that like the other click targets.
+        // A click on the strip edits the balance it shows, like a click on a payment row.
         let sresp = pointer_only(ui, sr, ui.id().with(("strip", cell.date))).on_hover_cursor(egui::CursorIcon::PointingHand);
-        sresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Closing balance {} on {}{}. Right-click to edit balance", money(b.value, true), budget_core::date::sdate(cell.date),
+        sresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Closing balance {} on {}{}. Click to edit balance", money(b.value, true), budget_core::date::sdate(cell.date),
             if b.adjusted { format!(", adjusted by {}", money(b.adjustment, true)) } else { String::new() })));
         if !egui::DragAndDrop::has_payload_of_type::<DraggedTransaction>(ui.ctx()) {
             sresp.context_menu(|ui| {
                 if ui.button("Edit balance").clicked() { clicked = Some(Action::EditBalance(cell.date)); ui.close(); }
             });
+            if sresp.clicked() { clicked = Some(Action::EditBalance(cell.date)); }
         }
         if sresp.hovered() {
             sresp.on_hover_ui(|ui| {
@@ -536,6 +539,7 @@ fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, corner: Co
                     ui.label(RichTextExt::muted(&format!("Before adjustment {}", money(b.value - b.adjustment, true)), ui));
                     ui.label(RichTextExt::muted(&format!("Adjustment {}", money(b.adjustment, true)), ui));
                 }
+                ui.label(RichTextExt::faint("Click to set what the bank shows.", ui));
             });
         }
     }
@@ -568,8 +572,9 @@ pub fn paid_toggle(flag: char) -> (&'static str, char) {
 /// and the coloured dot, besides the name and amount.
 fn row_name(row: &TranRow) -> String {
     let status = match row.flag { budget_core::FLAG_PAID => ", paid", budget_core::FLAG_IMPORTANT => ", important", _ => "" };
-    format!("{} {} on {}{status}{}. Click to edit; drag to move transaction",
-        row.text, row.amount, crate::names::long_date(row.date), if row.tip.note.is_some() { ", has a note" } else { "" })
+    // With its cents, which the row itself hides while "Show cents" is off.
+    format!("{} {} on {}{status}{}{}. Click to edit; drag to move transaction",
+        row.text, money(row.value, true), crate::names::long_date(row.date), if row.disabled { ", disabled" } else { "" }, if row.tip.note.is_some() { ", has a note" } else { "" })
 }
 
 fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill: Color32, decimals: bool) -> Option<Action> {
@@ -590,6 +595,7 @@ fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill:
         if ui.button("Edit whole payment").clicked() { action = Some(Action::EditPaymentFrom { id:row.payment_id, date:row.date }); ui.close(); }
         if ui.button("Filter this payment").clicked() { action = Some(Action::Filter(row.filter.clone())); ui.close(); }
         ui.separator();
+        if ui.button("End payment after this date…").clicked() { action = Some(Action::EndPayment { id:row.payment_id, date:row.date }); ui.close(); }
         if ui.button("Delete transaction (this date)").clicked() { action = Some(Action::DeleteTransaction { id:row.payment_id, date:row.date }); ui.close(); }
         if ui.button("Delete whole payment").clicked() { action = Some(Action::DeletePayment(row.payment_id)); ui.close(); }
     }); }
@@ -703,9 +709,10 @@ fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill:
                     let line = |ui: &mut Ui, k: &str, v: egui::RichText| {
                         ui.horizontal(|ui| { ui.label(RichTextExt::muted(k, ui)); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(v)); });
                     };
-                    line(ui, "Amount", egui::RichText::new(money(tip.amount, decimals)).strong().color(theme::legible(amount_col, ui.visuals().window_fill)));
-                    if (tip.planned - tip.amount).abs() >= 0.005 { line(ui, "Planned", egui::RichText::new(money(tip.planned, decimals))); }
-                    line(ui, "Balance after", egui::RichText::new(money(balance_display(tip.balance_after, decimals), decimals)));
+                    // The card is where the exact figures are: it shows cents also while the calendar rounds.
+                    line(ui, "Amount", egui::RichText::new(money(tip.amount, true)).strong().color(theme::legible(amount_col, ui.visuals().window_fill)));
+                    if (tip.planned - tip.amount).abs() >= 0.005 { line(ui, "Planned", egui::RichText::new(money(tip.planned, true))); }
+                    line(ui, "Balance after", egui::RichText::new(money(tip.balance_after, true)));
                     if let (Some(first), Some(last)) = (row.valid_days.first(), row.valid_days.last()) {
                         line(ui, "Can be paid", egui::RichText::new(format!("{} to {}", budget_core::date::sdate(*first), budget_core::date::sdate(*last))));
                     }
@@ -808,7 +815,7 @@ mod tests {
                 balance: Some(Balance { text: format!("B{}", date.get()), value: 1000.0, kind: BalKind::Normal, adjusted: false, adjustment: 0.0 }),
             }
         }).collect();
-        MonthView { key: Default::default(), cells, shown: payments * weeks * 7, shown_sum: 0.0,
+        MonthView { key: Default::default(), cells, shown: payments * weeks * 7, shown_sum: 0.0, elsewhere: None,
             total: payments * weeks * 7, brief: Vec::new(), below_min: false, shares_of_expenses: false, filtered: false,
             quick: QuickStats { opening: 0.0, closing: 0.0, min: 0.0, max: 0.0, avg: 0.0, income: 0.0, expenses: 0.0, corrections: 0.0, starting_balance: 0.0 } }
     }

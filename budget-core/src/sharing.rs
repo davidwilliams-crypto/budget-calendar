@@ -495,6 +495,7 @@ pub fn apply_command(
             )?;
         }
         "delete" => commands::delete(&mut db, record(s, c)?, optional_date(c, "date")?)?,
+        "end" => commands::end_payment(&mut db, record(s, c)?, integer(c, "date")?)?,
         "restore" => commands::restore(&mut db, record(s, c)?, integer(c, "date")?)?,
         "balance" => {
             let n = if required(c, "amount")?.is_null() {

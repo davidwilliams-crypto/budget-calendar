@@ -225,6 +225,10 @@ impl UnicodishWriter {
     pub fn write_raw(&mut self, s: &str) { self.out.push_str(s); }
 }
 
+/// The style block goes out unescaped: a browser does not decode `&#x002c;` inside `<style>`, so an
+/// escaped comma in a font list made it drop the whole rule.
+fn write_css(w: &mut UnicodishWriter) { w.write_raw(REPORT_CSS); w.write_raw("</style>\n"); }
+
 fn sdate(c: &Cal) -> String { sdate_dmy(c.get()) }
 /// `sdate_MY`: `December-2021`.
 fn sdate_my(c: &Cal) -> String { format!("{}-{}", MONTHS_FULL[c.month() as usize], c.year()) }
@@ -277,7 +281,8 @@ fn add_rep_row(w: &mut UnicodishWriter, st: &Stats, shade: &mut bool, desc: &str
 pub fn generate_stats_report(st: &Stats, images: ImageResolver) -> String {
     let mut w = UnicodishWriter::default();
     let mut shade = false;
-    w.write(&format!("<HTML>\n<HEAD>\n\t<TITLE>Budget Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n{REPORT_CSS}</style>\n"));
+    w.write("<HTML>\n<HEAD>\n\t<TITLE>Budget Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n");
+    write_css(&mut w);
     w.write("<TABLE BORDER=0 CELLSPACING=2>\n");
     w.write(&format!("<CAPTION>Budget from <B>{}</B> to <B>{}</B></CAPTION>\n", sdate(&st.start), sdate(&st.end)));
     w.write("<TR bgcolor=ddDDdd><TD><B>Description</B><TD ALIGN=RIGHT><B>Amount</B><TD ALIGN=RIGHT><B>%</B><TD ALIGN=RIGHT><B>&#43;&#47;&#45;</B><TD><B>Graph</B>");
@@ -350,7 +355,8 @@ fn excel_entries(w: &mut UnicodishWriter, rows: &[Row], r: &mut usize, st: &Stat
 pub fn generate_excel_stats_report(st: &Stats) -> String {
     let s = excel_number_style();
     let mut w = UnicodishWriter::default();
-    w.write(&format!("<HTML>\n<HEAD>\n\t<TITLE>Budget Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n{REPORT_CSS}</style>\n"));
+    w.write("<HTML>\n<HEAD>\n\t<TITLE>Budget Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n");
+    write_css(&mut w);
     w.write("<TABLE BORDER=0 CELLSPACING=2>\n");
     w.write(&format!("<CAPTION>Budget from <B>{}</B> to <B>{}</B></CAPTION>\n", sdate(&st.start), sdate(&st.end)));
     w.write("<TR bgcolor=eeEEee><TD><B>Description</B><TD ALIGN=RIGHT><B>Amount</B><TD ALIGN=RIGHT><B>%</B><TD ALIGN=RIGHT><B>&#43;&#47;&#45;</B>");
@@ -421,7 +427,8 @@ fn truncate_to_cents(v: f64) -> f64 {
 fn add_comp_row(w: &mut UnicodishWriter, base: &Stats, shade: &mut bool, desc: &str, v1: f64, indented: bool, v2: f64, images: ImageResolver) {
     let (v1, v2) = (truncate_to_cents(v1), truncate_to_cents(v2));
     let diff = snap_to_cent(v1 - v2);
-    let pct = if v1 == 0.0 || diff == 0.0 { f64::INFINITY } else { diff / v1 * 100.0 };
+    // Against the size of the base, so an expense's percent has the sign of the amount beside it.
+    let pct = if v1 == 0.0 || diff == 0.0 { f64::INFINITY } else { diff / v1.abs() * 100.0 };
     let bg = if *shade { "EEeeEE" } else { "FFffFF" };
     let diff_cell = if diff.abs() > 5.0 { f2html(diff) } else { String::new() };
     let pct_cell = if diff.abs() > 5.0 && pct.is_finite() { format!("{}{}", if pct > 0.0 { "+" } else { "" }, frac(pct, 0)) } else { String::new() };
@@ -437,7 +444,8 @@ fn add_comp_row(w: &mut UnicodishWriter, base: &Stats, shade: &mut bool, desc: &
 pub fn generate_comparison_report(base: &Stats, other: &Stats, images: ImageResolver) -> String {
     let mut w = UnicodishWriter::default();
     let mut shade = false;
-    w.write(&format!("<HTML>\n<HEAD>\n<TITLE>Budget Comparison Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n{REPORT_CSS}</style>\n"));
+    w.write("<HTML>\n<HEAD>\n<TITLE>Budget Comparison Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n");
+    write_css(&mut w);
     w.write("<TABLE BORDER=0 CELLSPACING=2>\n");
     let (rb, ro) = (range_string(base), range_string(other));
     w.write(&format!("<CAPTION>Stats comparison of two ranges <B>{rb}</B> vs <B>{ro}</B></CAPTION>\n"));
@@ -984,6 +992,27 @@ pub fn generate_monthly_calendar(db: &mut BudgetDb, start: &Cal, end: &Cal, opts
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The start of a page as written: escaped, except for its style block.
+    fn page_start(text: &str) -> String {
+        let (before, rest) = text.split_once("<style").unwrap();
+        let (css, after) = rest.split_once("</style>\n").unwrap();
+        format!("{}<style{css}</style>\n{}", unicodish(before), unicodish(after))
+    }
+
+    #[test]
+    fn an_expense_that_changed_has_the_same_sign_in_both_difference_columns() {
+        let html = |v1: f64, v2: f64| {
+            let mut w = UnicodishWriter::default();
+            add_comp_row(&mut w, &Stats::default(), &mut false, "Rent", v1, false, v2, &|_| None);
+            let cells: Vec<String> = w.out.split("<TD ALIGN=RIGHT>")
+                .map(|c| c.split("<TD>").next().unwrap().replace("&nbsp;", "").split('<').map(|part| part.split_once('>').map_or(part, |(_, text)| text)).collect::<String>().trim().to_string()).collect();
+            (cells[3].clone(), cells[4].clone())
+        };
+        assert_eq!(html(-1000.0, -1200.0), ("200.00".into(), "+20".into()));
+        assert_eq!(html(-1000.0, -800.0), ("-200.00".into(), "-20".into()));
+        assert_eq!(html(1000.0, 800.0), ("200.00".into(), "+20".into()));
+    }
     use crate::bgt;
 
     const DEC: i32 = 20211201;
@@ -1148,7 +1177,7 @@ mod tests {
         let st = calc_statistics(&mut db, &Cal::from_int(DEC), 1, true, None);
         let html = generate_stats_report(&st, &no_images);
         let head = "<HTML>\n<HEAD>\n\t<TITLE>Budget Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n<style type=\"text/css\">\nBODY { font: 10px Arial, Helvetica, sans-serif; }\nP, TD, TH, UL, DIV, .yspgen { font: 12px Arial, Helvetica, sans-serif; }\n</style>\n<TABLE BORDER=0 CELLSPACING=2>\n<CAPTION>Budget from <B>01-Dec-2021</B> to <B>31-Dec-2021</B></CAPTION>\n<TR bgcolor=ddDDdd><TD><B>Description</B><TD ALIGN=RIGHT><B>Amount</B><TD ALIGN=RIGHT><B>%</B><TD ALIGN=RIGHT><B>&#43;&#47;&#45;</B><TD><B>Graph</B>";
-        assert!(html.starts_with(&unicodish(head)));
+        assert!(html.starts_with(&page_start(head)));
         // Disposable Income = 3000 - 3030 = -30, -1.0% of income, planned diff 0 -> empty
         assert!(html.contains(&unicodish("<TR bgcolor=FFffFF><TD>Disposable Income<TD ALIGN=RIGHT>&nbsp;&nbsp;&nbsp;-30.00<TD ALIGN=RIGHT>&nbsp;&nbsp;&nbsp;-1.0<TD ALIGN=RIGHT>&nbsp;&nbsp;&nbsp;<TD><img src=\"file://icons/red_g.gif\" height=10 width=2>\n")));
         assert!(html.contains(&unicodish("<TR bgcolor=EEeeEE><TD>Total Income<TD ALIGN=RIGHT>&nbsp;&nbsp;&nbsp;3,000.00<TD ALIGN=RIGHT>&nbsp;&nbsp;&nbsp;100.0<TD ALIGN=RIGHT>&nbsp;&nbsp;&nbsp;<TD><img src=\"file://icons/blue_g.gif\" height=10 width=297>\n")));
@@ -1182,7 +1211,7 @@ mod tests {
         let st = calc_statistics(&mut db, &Cal::from_int(DEC), 1, true, None);
         let html = generate_excel_stats_report(&st);
         let s = excel_number_style();
-        assert!(html.starts_with(&unicodish("<HTML>\n<HEAD>\n\t<TITLE>Budget Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n<style type=\"text/css\">\nBODY { font: 10px Arial, Helvetica, sans-serif; }\nP, TD, TH, UL, DIV, .yspgen { font: 12px Arial, Helvetica, sans-serif; }\n</style>\n<TABLE BORDER=0 CELLSPACING=2>\n<CAPTION>Budget from <B>01-Dec-2021</B> to <B>31-Dec-2021</B></CAPTION>\n<TR bgcolor=eeEEee><TD><B>Description</B><TD ALIGN=RIGHT><B>Amount</B><TD ALIGN=RIGHT><B>%</B><TD ALIGN=RIGHT><B>&#43;&#47;&#45;</B>")));
+        assert!(html.starts_with(&page_start("<HTML>\n<HEAD>\n\t<TITLE>Budget Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n<style type=\"text/css\">\nBODY { font: 10px Arial, Helvetica, sans-serif; }\nP, TD, TH, UL, DIV, .yspgen { font: 12px Arial, Helvetica, sans-serif; }\n</style>\n<TABLE BORDER=0 CELLSPACING=2>\n<CAPTION>Budget from <B>01-Dec-2021</B> to <B>31-Dec-2021</B></CAPTION>\n<TR bgcolor=eeEEee><TD><B>Description</B><TD ALIGN=RIGHT><B>Amount</B><TD ALIGN=RIGHT><B>%</B><TD ALIGN=RIGHT><B>&#43;&#47;&#45;</B>")));
         // incomeVec = [(Uncategorized-Income), Salary] -> Total Expenses on row 6
         assert!(html.contains(&unicodish(&format!("<TR><TD><B>Disposable Income:</B><TD ALIGN=RIGHT {s} FORMULA='=B3+B6'>-30.00<TD ALIGN=RIGHT {s}FORMULA='=B2/B3*100.0'>-1.00\n<TD ALIGN=RIGHT>\n"))));
         assert!(html.contains(&unicodish(&format!("<TR><TD><B>Total Income:</B><TD ALIGN=RIGHT {s} FORMULA=\"=+B4\" >3,000.00<TD ALIGN=RIGHT {s}>100.00\n<TD ALIGN=RIGHT><FONT COLOR=aaAAaa>0.00</FONT>\n"))));
@@ -1207,7 +1236,7 @@ mod tests {
         let base = calc_statistics(&mut db, &Cal::from_int(DEC), 1, true, None);
         let other = calc_statistics(&mut db, &Cal::from_int(20211101), 1, true, None);
         let html = generate_comparison_report(&base, &other, &no_images);
-        assert!(html.starts_with(&unicodish("<HTML>\n<HEAD>\n<TITLE>Budget Comparison Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n<style type=\"text/css\">\nBODY { font: 10px Arial, Helvetica, sans-serif; }\nP, TD, TH, UL, DIV, .yspgen { font: 12px Arial, Helvetica, sans-serif; }\n</style>\n<TABLE BORDER=0 CELLSPACING=2>\n<CAPTION>Stats comparison of two ranges <B>Dec, 2021</B> vs <B>Nov, 2021</B></CAPTION>\n<TR bgcolor=ddDDdd><TD><B>Description</B><TD ALIGN=CENTER><B>Dec, 2021<br>(base)<br>amount</B><TD ALIGN=CENTER><B>Nov, 2021<br>(other)<br>amount</B><TD ALIGN=CENTER><B>&#43;&#47;&#45;<br>amount</B><TD ALIGN=CENTER><B>&#43;&#47;&#45;<br>%</B><TD><B>Graph</B>")));
+        assert!(html.starts_with(&page_start("<HTML>\n<HEAD>\n<TITLE>Budget Comparison Report</TITLE>\n</HEAD>\n<BODY bgcolor=ffffff>\n<style type=\"text/css\">\nBODY { font: 10px Arial, Helvetica, sans-serif; }\nP, TD, TH, UL, DIV, .yspgen { font: 12px Arial, Helvetica, sans-serif; }\n</style>\n<TABLE BORDER=0 CELLSPACING=2>\n<CAPTION>Stats comparison of two ranges <B>Dec, 2021</B> vs <B>Nov, 2021</B></CAPTION>\n<TR bgcolor=ddDDdd><TD><B>Description</B><TD ALIGN=CENTER><B>Dec, 2021<br>(base)<br>amount</B><TD ALIGN=CENTER><B>Nov, 2021<br>(other)<br>amount</B><TD ALIGN=CENTER><B>&#43;&#47;&#45;<br>amount</B><TD ALIGN=CENTER><B>&#43;&#47;&#45;<br>%</B><TD><B>Graph</B>")));
         // Total Income: 3,000 (Dec, 2 pay days) vs 3,000 (Nov) -> no diff cells; bar = other/max(|base totals|) = 3000/3030
         assert_eq!(other.total_income, 3000.0);
         assert!(html.contains(&unicodish(&format!("<TR bgcolor=EEeeEE><TD>Total Income<TD ALIGN=RIGHT>&nbsp;&nbsp;&nbsp;{0}<TD ALIGN=RIGHT>&nbsp;&nbsp;&nbsp;{0}<TD ALIGN=RIGHT>&nbsp;&nbsp;&nbsp;<TD ALIGN=RIGHT>&nbsp;&nbsp;&nbsp;<TD><img src=\"file://icons/blue_g.gif\" height=10 width=297>\n", f2html(3000.0)))));

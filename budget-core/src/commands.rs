@@ -40,9 +40,7 @@ fn check_payment_input(db: &BudgetDb, payment: &Payment, id: Option<i32>) -> Res
         return Err("A loan payment cannot be tentative. Clear Tentative or choose another end condition.".into());
     }
     let except = idx;
-    if !db.is_valid_description(&payment.description, except) || !db.is_valid_category(payment.category.as_deref(), except) {
-        return Err("Payment descriptions and categories conflict.".into());
-    }
+    check_names(db, payment, except)?;
     // An existing payment's unchanged legacy amount may lie outside the range; keep it editable.
     let unchanged_amount = idx
         .is_some_and(|i| db.payments[i].amount.to_bits() == payment.amount.to_bits());
@@ -53,6 +51,18 @@ fn check_payment_input(db: &BudgetDb, payment: &Payment, id: Option<i32>) -> Res
         return Err(SAME_CATEGORY_ERROR.into());
     }
     validate_loan(payment)?;
+    Ok(())
+}
+
+/// The file format tells a category from a payment by its name, so one name cannot be both.
+pub fn check_names(db: &BudgetDb, payment: &Payment, except: Option<usize>) -> Result<(), String> {
+    let short = |name: &str| name.chars().take(60).collect::<String>();
+    if !db.is_valid_description(&payment.description, except) {
+        return Err(format!("\u{201c}{0}\u{201d} is already the name of a category. Use a longer name, such as \u{201c}{0} payment\u{201d}.", short(&payment.description)));
+    }
+    if !db.is_valid_category(payment.category.as_deref(), except) {
+        return Err(format!("\u{201c}{}\u{201d} is already the name of a payment, so it cannot be a category too. Use a different category.", short(payment.category.as_deref().unwrap_or(""))));
+    }
     Ok(())
 }
 
@@ -788,6 +798,43 @@ pub fn delete(db: &mut BudgetDb, id: i32, date: Option<i32>) -> Result<(), Strin
     }
     Ok(())
 }
+
+/// End a payment after its transaction on `date`: that one and every earlier one stay as they are, and
+/// nothing is scheduled later. The record is kept, so past months and reports do not change.
+pub fn end_payment(db: &mut BudgetDb, id: i32, date: i32) -> Result<(), String> {
+    valid_date(date)?;
+    let i = db.get_by_id(id).ok_or("This payment no longer exists.")?;
+    let original = db.payments[i].clone();
+    validate_future_payment(&original)?;
+    let mut next = Cal::from_int(date);
+    next.add(Field::Day, 1);
+    let next = next.get();
+    valid_date(next)?;
+    let mut cut = cut(&original, next);
+    let mut ended = match cut.first {
+        Some((k, _)) if k > 0 => {
+            // A tentative payment's period may hold both dates; the comparison below then refuses.
+            cut.boundary = next;
+            earlier_part(&original, &cut)
+        }
+        Some(_) => return Err(CANNOT_END.into()),
+        // The regular schedule is over: only transactions moved or added after the date remain.
+        None => { let mut ended = original.clone(); retain_dated(&mut ended, |d| d < next); ended }
+    };
+    align_end_date(&mut ended);
+    validate_future_payment(&ended)?;
+    let from = history_start(&original)?.min(date);
+    let mut horizon = Cal::from_int(next);
+    horizon.add(Field::Year, 9);
+    let horizon = if horizon.year() > YEAR_MAX { DATE_MAX } else { horizon.get() };
+    let before = schedule_snapshot(db.today, std::slice::from_ref(&original), from, horizon)?;
+    if before.range(next..).next().is_none() { return Err("This payment has no transactions after this date.".into()); }
+    let after = schedule_snapshot(db.today, std::slice::from_ref(&ended), from, horizon)?;
+    if before.range(..next).ne(after.range(..next)) || after.range(next..).next().is_some() { return Err(CANNOT_END.into()); }
+    db.replace_payment(i, ended);
+    Ok(())
+}
+const CANNOT_END: &str = "This payment cannot end here without changing its earlier transactions. Edit the whole payment and choose an end date instead.";
 
 /// Restore a deleted or moved-away occurrence: the original's `restore_transaction`
 /// (`pmt.clear(date)`, `db.update(pmt)`; analysis/05 §1.5 item 5).

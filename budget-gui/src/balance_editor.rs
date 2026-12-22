@@ -24,6 +24,9 @@ impl BalanceEditor {
         Self { date, amount: seed_text.clone(), seed_text, seed_value: current, adjusted, error: None, focus_amount: true }
     }
 
+    /// A balance was typed that closing the editor would lose.
+    pub fn is_changed(&self) -> bool { self.amount != self.seed_text }
+
     pub fn set_error(&mut self, error: String) { self.error = Some(error); }
 
     fn apply(&mut self) -> BalanceAction {
