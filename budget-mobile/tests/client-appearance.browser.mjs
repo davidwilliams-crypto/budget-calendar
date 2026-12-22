@@ -81,10 +81,13 @@ try{
   await page.getByLabel('Username',{exact:true}).fill('appearance-owner');await page.locator('input[name=password]').fill(password);await page.getByRole('button',{name:'Sign in',exact:false}).click();
   await page.getByRole('button',{name:'Use the recovery key instead'}).click();await readable('unlock');
   await page.getByLabel('Recovery key',{exact:true}).fill(recovery);await page.getByRole('button',{name:'Unlock budget',exact:true}).click();
-  await page.getByRole('heading',{name:'Today',exact:true}).waitFor();await readable('Today');
+  await page.getByRole('heading',{name:'Today',exact:true}).waitFor();
+  assert.ok(await page.evaluate(()=>document.querySelector('#tide').getAnimations({subtree:true}).length>0),'the water rises when the app opens');
+  await readable('Today');
   await scrubbed(page);
   for(const name of ['Calendar','Activity','Settings']){await page.locator('.nav-item',{hasText:name}).click();await page.locator('.nav-item.active',{hasText:name}).waitFor();await readable(name);if(name==='Calendar')await watered(page,colorScheme)}
-  await page.locator('.nav-item',{hasText:'Today'}).click();await page.locator('[data-action=entry]').first().click();await readable('entry');
+  await page.waitForTimeout(1300);await page.locator('.nav-item',{hasText:'Today'}).click();assert.equal(await page.evaluate(()=>document.querySelector('#tide').getAnimations({subtree:true}).length),0,'and only then');
+  await page.locator('[data-action=entry]').first().click();await readable('entry');
   await page.getByRole('button',{name:'Edit entry'}).click();await readable('editor');
   await page.locator('#sheet input[name=amount]').fill('9');await page.getByRole('button',{name:'Close dialog'}).click();await readable('discard question');
   await page.getByRole('button',{name:'Discard draft'}).click();

@@ -7,12 +7,13 @@ const days = (...balances) => balances.map((closingBalance, i) => ({ date: 20261
 
 test('zero is always on the scale, and more money is higher water', () => {
   const rich = levelOf([900, 1000]);
-  assert.equal(rich(0), 100, 'a month far above zero still stands on zero');
+  assert.equal(rich(0), 92, 'a month far above zero still stands on zero');
   assert.ok(rich(1000) < rich(900) && rich(900) < rich(0));
   const poor = levelOf([-300, -100]);
-  assert.equal(poor(-300), 100);
+  assert.equal(poor(-300), 92);
   assert.ok(poor(0) < poor(-100), 'zero is above water that is below zero');
-  assert.ok([levelOf([0, 0]), levelOf([])].every((level) => Number.isFinite(level(0))), 'an empty month draws');
+  assert.equal(levelOf([0, 0])(0), 92, 'an empty account is water on the floor, not a full tank');
+  assert.equal(levelOf([])(0), 92);
 });
 
 test('each day is level, and the change lies between two days without passing either', () => {

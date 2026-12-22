@@ -2,15 +2,18 @@
 // level across each day, moving only where one day meets the next, never past the balances on either side, and on
 // a scale that always includes zero. It uses SVG attributes only, because the page's policy allows no inline styles.
 const EASE = 0.2;
+// The highest and lowest the water stands, as on Windows, so both ends of the scale stay visible.
 const TOP = 8;
+const FLOOR = 92;
 const round = (value) => Math.round(value * 100) / 100;
 
 /** Turns a balance into a height from 0 (top) to 100 (bottom) for the given days. */
 export function levelOf(balances) {
   const high = Math.max(0, ...balances),
-    low = Math.min(0, ...balances),
-    span = high - low || 1;
-  return (balance) => round(TOP + ((high - balance) / span) * (100 - TOP));
+    low = Math.min(0, ...balances);
+  // With nothing in the account on any day there is no scale: the water lies on the floor.
+  if (high === low) return () => FLOOR;
+  return (balance) => round(TOP + ((high - balance) / (high - low)) * (FLOOR - TOP));
 }
 
 /** The surface of the water, one unit of width a day. */

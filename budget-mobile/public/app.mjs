@@ -568,27 +568,30 @@ function unpaidPanel(now) {
     )
     .join('')}</ul></details>`;
 }
-// The days drawn on Today, for reading the balance under a finger. The water rises once, when the app opens.
+// The days drawn on Today, for reading the balance under a finger. The water rises once, when the app opens; the
+// first sync often draws the page again meanwhile, so the new drawing carries on from where the old one was.
+const RISE = 1300;
 let tide = null,
-  tideShown = false;
+  tideShown;
+const sinceTide = () => performance.now() - (tideShown ??= performance.now());
 function todayView() {
   const now = today(),
     data = forecast(),
     current = data.days.find((d) => d.date === now),
     upcoming = upcomingEntries(data),
     low = data.lowPoint,
+    steady = data.days.every((d) => d.closingBalance === current?.closingBalance),
     lastSet = (state.value.working.adjustments?.opt || [])
       .filter((o) => !o.deleted && o.date <= now)
       .reduce((latest, o) => Math.max(latest, o.date), 0);
   // A week behind and the month ahead, so the water shows where the balance came from as well as where it goes.
   tide = { now, days: forecast(offsetDate(now, -7), offsetDate(now, 30)).days };
-  const rise = tideShown ? '' : ' rise';
-  tideShown = true;
+  const rise = sinceTide() < RISE ? ' rise' : '';
   return `<div class="page-heading compact-heading"><h1>Today</h1><p>${esc(dateLabel(now, { weekday: 'long', month: 'long', day: 'numeric' }))}</p></div>
  <div class="dashboard-grid"><section class="overview" aria-label="Forecast overview">
   <div class="tide-card"><h2 id="tide-label">Closing balance today</h2><div class="balance-amount" id="tide-amount">${esc(money(current?.closingBalance))}</div>
   <div class="tide-box${rise}" id="tide">${tidePanel(tide.days, now, low?.date)}</div>
-  ${low ? `<button class="tide-low" data-action="forecast-day" data-date="${low.date}"><span>${low.date === now ? 'Today is the lowest of the next 31 days' : `Lowest in the next 31 days, ${esc(dateLabel(low.date))}`}</span><strong class="${low.balance < 0 ? 'trouble' : ''}">${esc(money(low.balance))} <span aria-hidden="true">›</span></strong></button>` : ''}</div>
+  ${low ? `<button class="tide-low" data-action="forecast-day" data-date="${low.date}"><span>${steady ? 'No change in the next 31 days' : low.date === now ? 'Today is the lowest of the next 31 days' : `Lowest in the next 31 days, ${esc(dateLabel(low.date))}`}</span><strong class="${low.balance < 0 ? 'trouble' : ''}">${esc(money(low.balance))} <span aria-hidden="true">›</span></strong></button>` : ''}</div>
   ${
    lastSet
      ? button(
@@ -677,6 +680,7 @@ function bindTide() {
   const box = document.querySelector('#tide'),
     lamp = box?.querySelector('.lamp');
   if (!lamp) return;
+  if (box.classList.contains('rise')) box.style.setProperty('--since', `${-sinceTide()}ms`);
   const { days, now } = tide,
     level = levelOf(days.map((d) => d.closingBalance)),
     show = (day) => {
