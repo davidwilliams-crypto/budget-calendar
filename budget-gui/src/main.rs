@@ -18,6 +18,7 @@ mod refresh;
 mod recovery;
 mod reports;
 mod theme;
+mod tide;
 mod undo;
 mod view;
 mod version;
@@ -57,7 +58,7 @@ fn app_icon() -> egui::IconData {
 /// The colour of a figure: negative when its printed text shows a minus sign, so the colour and the
 /// sign a reader sees always agree (a value such as -0.7 prints "−" in whole-dollar mode).
 fn sign_colour(t: &Tokens, v: f64, decimals: bool) -> egui::Color32 {
-    if view::is_negative(v, decimals) { t.negative } else { t.positive }
+    if view::is_negative(v, decimals) { t.expense } else { t.positive }
 }
 
 fn home_dir() -> PathBuf {
@@ -1203,7 +1204,7 @@ impl App {
             ("Saved", "Everything is saved to disk", false)
         };
         let current = self.file.as_deref().map(|path| (ph::FILE_TEXT, file_name(path), path.display().to_string()))
-            .or_else(|| shared.map(|doc| (ph::USERS, doc.working.name.clone(), format!("Shared household · {}", doc.working.name))));
+            .or_else(|| shared.map(|doc| (ph::USERS, doc.working.name.clone(), format!("Shared household: {}", doc.working.name))));
         let is_shared = shared.is_some();
         let brand = self.brand_texture.get_or_insert_with(|| {
             let icon = app_icon();
@@ -1218,7 +1219,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = SP2;
                 // brand > file > actions: the title is the largest, the version chip the quietest.
-                ui.label(RichText::new(if compact { "Budget" } else { "Budget Calendar" }).size(18.0).family(egui::FontFamily::Name("semi".into())).color(t.text)).on_hover_text("Budget Calendar");
+                ui.label(RichText::new(if compact { "Budget" } else { "Budget Calendar" }).font(theme::wide(16.0)).color(t.text)).on_hover_text("Budget Calendar");
                 if ui.add(Button::new(RichText::new(format!("v{}", version::VERSION)).text_style(ts(CAPTION)).color(t.text_muted)).frame(false))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Current version and change history").clicked() { self.dialogs.about = true; }
@@ -1234,7 +1235,7 @@ impl App {
                     }
                 }
                 if self.db.is_some() {
-                    let dot = if attention { t.important } else { t.positive };
+                    let dot = if attention { t.text } else { t.positive };
                     let pill = theme::status_pill(ui, status, dot, attention, &t);
                     if is_shared {
                         let action = pill.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1252,15 +1253,15 @@ impl App {
                 if self.db.is_some() {
                     let caption = if compact { "Payment" } else { "New payment" };
                     let add = theme::primary_button(ui, format!("{}  {caption}", ph::PLUS), &t)
-                        .on_hover_text("Add a one-time or repeating payment · Ctrl+N");
+                        .on_hover_text("Add a one-time or repeating payment (Ctrl+N)");
                     accessible_name(ui.ctx(), &add, "New payment");
                     if add.clicked() { self.new_payment(self.new_payment_date()); }
                     let label = format!("{}  {}", ph::FLOPPY_DISK, if compact { "Save" } else { "Save changes" });
                     if self.dirty {
                         // Raised to the accent only while there is something to save.
-                        if theme::accent_outline_button(ui, label, &t).on_hover_text("Save your budget · Ctrl+S").clicked() { self.save(); }
+                        if theme::accent_outline_button(ui, label, &t).on_hover_text("Save your budget (Ctrl+S)").clicked() { self.save(); }
                     } else {
-                        ui.add_enabled_ui(false, |ui| { theme::secondary_button(ui, label, &t).on_disabled_hover_text(detail); });
+                        ui.add_enabled_ui(false, |ui| { theme::quiet_button(ui, Button::new(RichText::new(label).color(t.text_muted)).min_size(Vec2::new(0.0, 36.0))).on_disabled_hover_text(detail); });
                     }
                 }
                 // Laid out from the right edge, so the last menu comes first: they read File, Edit, View, Reports.
@@ -1269,14 +1270,14 @@ impl App {
                 }
                 theme::menu(ui, "View", |ui| {
                     let mut dark = self.dark;
-                    if ui.checkbox(&mut dark, "Dark appearance").clicked() { ui.close(); self.set_dark(ui.ctx(), dark); }
+                    if theme::checkbox(ui, true, &mut dark, "Dark appearance").clicked() { ui.close(); self.set_dark(ui.ctx(), dark); }
                     let narrow = ui.ctx().content_rect().width() < SUMMARY_MIN_WINDOW;
-                    if ui.checkbox(&mut self.show_summary, "Monthly breakdown on wide screens")
+                    if theme::checkbox(ui, true, &mut self.show_summary, "Monthly breakdown on wide screens")
                         .on_hover_text(format!("Shown while the window is at least {SUMMARY_MIN_WINDOW:.0} pixels wide")).clicked() {
                         self.save_config();
                         if self.show_summary && narrow { self.notify("Widen the window to see the monthly breakdown."); }
                     }
-                    if ui.checkbox(&mut self.cfg.show_decimals_in_cv, "Show cents in calendar").clicked() { self.view = None; self.save_config(); }
+                    if theme::checkbox(ui, true, &mut self.cfg.show_decimals_in_cv, "Show cents in calendar").clicked() { self.view = None; self.save_config(); }
                     if ui.button("Low balance warning…").on_hover_text("Choose the balance below which a day is marked low").clicked() {
                         self.dialogs.low_balance = Some(LowBalance { text: format!("{:.2}", self.cfg.min_balance_4_max_saving), error: None, focus: true });
                         ui.close();
@@ -1335,25 +1336,12 @@ impl App {
         let compact = ui.available_width() < 960.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = SP2;
-            Frame::new().fill(t.bg).corner_radius(8).inner_margin(3).show(ui, |ui| {
+            theme::segment_track(&t, t.bg).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let enabled = self.db.is_some();
                 for (payments, icon, label) in [(false, ph::CALENDAR_BLANK, "Calendar"), (true, ph::LIST_BULLETS, "Payments")] {
                     let selected = self.show_payments == payments;
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(108.0, 32.0), Sense::click());
-                    let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-                    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, label));
-                    let hovered = enabled && resp.hovered();
-                    if selected {
-                        ui.painter().rect(rect, 6, t.surface, Stroke::new(1.0_f32, t.border), StrokeKind::Inside);
-                        // 2px accent underline marks the active segment.
-                        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rect.min.x + 14.0, rect.max.y - 3.0), egui::pos2(rect.max.x - 14.0, rect.max.y - 1.0)), 1, t.accent);
-                    } else if hovered {
-                        ui.painter().rect_filled(rect, 6, t.surface_hover);
-                    }
-                    if resp.has_focus() { ui.painter().rect_stroke(rect.expand(1.0), 7, Stroke::new(2.0_f32, t.accent), StrokeKind::Outside); }
-                    let color = if !enabled { t.text_muted.gamma_multiply(0.6) } else if selected { t.accent } else if hovered { t.text } else { t.text_muted };
-                    ui.painter().text(rect.center() - Vec2::new(0.0, 1.0), Align2::CENTER_CENTER, format!("{icon}  {label}"), ts(SEMI).resolve(ui.style()), color);
+                    let resp = theme::segment(ui, &t, t.bg, Vec2::new(108.0, 32.0), &format!("{icon}  {label}"), label, selected, enabled);
                     if enabled && resp.clicked() {
                         self.show_payments = payments;
                         if payments { self.payment_list.focus_search = true; }
@@ -1368,9 +1356,13 @@ impl App {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.month_navigation(ui, &t, compact));
                 });
             } else {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("Your complete payment schedule").color(t.text_muted).text_style(ts(CAPTION)));
-                });
+                let Some(db) = &self.db else { return };
+                let shown = self.payment_list.count(db, (self.generation, db.update_count), self.today);
+                ui.add_space(SP3);
+                ui.label(RichText::new("Payments").font(theme::wide(22.0)));
+                let all = db.payments.len();
+                let count = if shown == all { all.to_string() } else { format!("{shown} of {all}") };
+                ui.label(RichText::new(format!("{count} {}", payment_list::payments_noun(all))).color(t.text_muted));
             }
         });
     }
@@ -1383,8 +1375,8 @@ impl App {
             let previous = icon_button(ui, ph::CARET_LEFT, "Previous month").on_hover_text("Previous month (PgUp)\nHold a dragged payment here to move to this month");
             if previous.clicked() { self.go(-1); }
             self.drag_month_navigation(ui.ctx(), &previous, -1);
-            let months = ui.button(RichText::new(format!("{} {}  {}", MONTHS_LONG[self.cur.month() as usize], self.cur.year(), ph::CARET_DOWN))
-                .size(if compact { 17.0 } else { 20.0 }).family(egui::FontFamily::Name("semi".into())));
+            let months = theme::quiet_button(ui, Button::new(RichText::new(format!("{} {}  {}", MONTHS_LONG[self.cur.month() as usize], self.cur.year(), ph::CARET_DOWN))
+                .font(theme::wide(if compact { 17.0 } else { 22.0 }))));
             egui::Popup::menu(&months).sense(Sense::hover())
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 let mut year = self.cur.year();
@@ -1396,9 +1388,10 @@ impl App {
                     note_text_focus(ui.ctx(), &r);
                 });
                 if year != self.cur.year() { self.go((year - self.cur.year()) * 12); }
-                egui::Grid::new("month_picker").num_columns(3).show(ui, |ui| {
+                egui::Grid::new("month_picker").num_columns(3).spacing([2.0, 2.0]).show(ui, |ui| {
                     for (month, label) in MONTHS.iter().enumerate() {
-                        if ui.selectable_label(month as i32 == self.cur.month(), *label).clicked() {
+                        let now = self.today / 100 == year * 100 + month as i32 + 1;
+                        if theme::pick_cell(ui, &self.t, Vec2::new(60.0, 34.0), label, MONTHS_LONG[month], month as i32 == self.cur.month(), now).clicked() {
                             self.go(month as i32 - self.cur.month()); ui.close();
                         }
                         if month % 3 == 2 { ui.end_row(); }
@@ -1412,18 +1405,18 @@ impl App {
         // Today is the call to action only with a budget open and another month on screen.
         let away = open && self.cur.get() / 100 != self.today / 100;
         if away {
-            if theme::primary_button(ui, format!("{}  Today", ph::DOT_OUTLINE), t).on_hover_text("Jump to the current month (Home or T)").clicked() { self.go_today(); }
+            if theme::today_button(ui, "Today", t).on_hover_text("Jump to the current month (Home or T)").clicked() { self.go_today(); }
         } else if open {
-            ui.add_enabled(false, Button::new(RichText::new("Today").color(t.text_muted)).min_size(Vec2::new(0.0, 32.0)))
+            ui.add_enabled(false, Button::new(RichText::new("Today").color(t.text_muted)).frame(false).min_size(Vec2::new(0.0, 32.0)))
                 .on_disabled_hover_text("You are already viewing the current month");
         } else {
             // No budget: a plain secondary control that is off, not a blue button.
-            ui.add_enabled_ui(false, |ui| theme::secondary_button(ui, format!("{}  Today", ph::DOT_OUTLINE), t))
+            ui.add_enabled_ui(false, |ui| theme::secondary_button(ui, "Today", t))
                 .inner.on_disabled_hover_text("Open a budget to move between months");
         }
     }
 
-    /// "Showing 7 of 20 · cat:Auto  Total −312.50 ×": the active search above the grid, what its
+    /// "Showing 7 of 20: cat:Auto  Total −312.50 ×": the active search above the grid, what its
     /// matches add up to this month, and a × that clears it.
     fn filter_chip(&mut self, ui: &mut egui::Ui, t: &Tokens, shown: usize, total: usize, sum: f64, elsewhere: Option<i32>) {
         let mut clear = false;
@@ -1431,11 +1424,14 @@ impl App {
         let chip = tint(t.surface, t.accent, 0.12);
         Frame::new().fill(chip).stroke(Stroke::new(1.0_f32, t.accent))
             .corner_radius(theme::RADIUS).inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| {
+                // A slim chip: the calendar below keeps its rows.
+                ui.spacing_mut().interact_size.y = 24.0;
+                ui.spacing_mut().button_padding.y = 3.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = SP2;
                     let query = &view::readable_filter(&self.filter_text);
-                    let caption = if shown == 0 { format!("No matches this month · {query}") }
-                        else { format!("Showing {shown} of {total} · {query}") };
+                    let caption = if shown == 0 { format!("No matches this month: {query}") }
+                        else { format!("Showing {shown} of {total}: {query}") };
                     let reserve = if shown == 0 && elsewhere.is_none() { 48.0 } else { 240.0 };
                     ui.scope(|ui| {
                         ui.set_max_width((ui.available_width() - reserve).max(80.0));
@@ -1463,120 +1459,108 @@ impl App {
     }
 
     fn filter_box(&mut self, ui: &mut egui::Ui, t: &Tokens, width: f32) {
-        let active = !self.filter_text.trim().is_empty();
-        let stroke = Stroke::new(1.0_f32, if self.filter_error.is_some() { t.negative } else if active { t.accent } else { t.border });
-        Frame::new().fill(t.bg).stroke(stroke).corner_radius(7).inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| {
-            ui.set_width(width);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = SP2;
-                ui.label(RichText::new(ph::MAGNIFYING_GLASS).text_style(ts(ICON)).color(t.text_muted));
-                let r = ui.add(TextEdit::singleline(&mut self.filter_text).id_source(("transaction_search", self.generation)).frame(false)
-                    .hint_text("Search transactions").desired_width(width - 62.0));
-                accessible_name(ui.ctx(), &r, "Search transactions");
-                note_text_focus(ui.ctx(), &r);
-                if self.focus_filter { r.request_focus(); self.focus_filter = false; }
-                if active && (r.has_focus() || r.lost_focus()) && !self.has_modal()
-                    && !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.key_pressed(Key::Escape)) {
-                    self.filter_text.clear();
-                    r.request_focus();
-                    self.set_filter();
-                } else if r.changed() { self.set_filter(); }
-                r.on_hover_text("Search descriptions, categories or amounts. Try cat:Auto or <-100. Esc clears the search.");
-                if active {
-                    let clear = ui.add(Button::new(RichText::new(ph::X).text_style(ts(ICON)).color(t.text_muted)).frame(false));
-                    accessible_name(ui.ctx(), &clear, "Clear search");
-                    if clear.on_hover_text("Clear search").clicked() { self.filter_text.clear(); self.set_filter(); }
-                }
-            });
-        });
+        let escape = !self.has_modal();
+        let edge = if self.filter_error.is_some() { t.negative } else if self.filter_text.trim().is_empty() { t.border } else { t.accent };
+        let (response, cleared) = search_box(ui, t, width, edge, &mut self.filter_text, ("transaction_search", self.generation), "Search transactions", &mut self.focus_filter, escape);
+        if cleared || response.changed() { self.set_filter(); }
+        response.on_hover_text("Search descriptions, categories or amounts. Try cat:Auto or <-100. Esc clears the search.");
     }
 
     // ---------- body ----------
 
     fn stats(&self, ui: &mut egui::Ui, v: &MonthView) -> Option<calendar::Action> {
         let t = &self.t;
+        let c = &t.tide;
         let q = &v.quick;
         let compact = ui.available_width() < 960.0;
         let mut action = None;
         let tiles = [
-            (if compact { "Opening" } else { "Opening balance" }, q.opening, t.text),
-            ("Money in", q.income, t.positive),
-            ("Money out", q.expenses.abs(), t.negative),
-            (if compact { "Closing" } else { "Closing balance" }, q.closing, t.text),
+            (if compact { "Opening" } else { "Opening balance" }, q.opening, c.ink),
+            ("Money in", q.income, c.money_in),
+            ("Money out", q.expenses.abs(), c.ink),
+            (if compact { "Closing" } else { "Closing balance" }, q.closing, c.ink),
         ];
-        let width = ((ui.available_width() - SP2 * 3.0) / 4.0).floor();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = SP2;
-            ui.spacing_mut().interact_size.y = 22.0;
-            for (index, (label, value, color)) in tiles.iter().enumerate() {
-                // Closing balance is the hero tile: accent-tinted, accent border, larger value.
-                let hero = index == 3;
-                let card = if hero && v.below_min { t.card().stroke(Stroke::new(1.0_f32, t.low.1)) }
-                    else if hero { t.card().fill(tint(t.surface, t.accent, 0.06)).stroke(Stroke::new(1.0_f32, t.accent)) }
-                    else { t.card() };
+        // The lines that can still follow the panel: the active search and the corrections note.
+        let below = SP2 + if v.filtered { 32.0 } else { 0.0 } + if q.corrections_note().is_some() { 22.0 } else { 0.0 };
+        let height = tide::panel_height(ui.available_height() - below, calendar::full_height(v));
+        let slim = height <= tide::SLIM;
+        let (panel, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+        tide::ground(ui, panel, t);
+        let figures_h = if slim { height } else { 60.0 };
+        // The slim panel is one row of figures: a crest behind them would run through the numbers.
+        if let Some(month) = tide::Month::new(v, self.today).filter(|_| !slim) {
+            let zone = egui::Rect::from_min_max(egui::pos2(panel.min.x, panel.min.y + figures_h), panel.max);
+            // The picture is a pointer shortcut to a day; the keyboard reaches the same days through the calendar.
+            let shore = calendar::pointer_only(ui, zone, ui.id().with("tide"));
+            shore.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, month.describe()));
+            let pointed = tide::paint(ui, panel, zone, &month, t, self.cfg.show_decimals_in_cv);
+            if pointed.is_some() && shore.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { action = pointed.map(calendar::Action::Day); }
+        }
+        if slim && v.below_min {
+            ui.painter().rect_stroke(panel, theme::RADIUS, Stroke::new(1.5_f32, c.trouble), StrokeKind::Inside);
+        }
+        let inner = panel.shrink2(Vec2::new(SP3, 0.0));
+        // The closing balance is where the month lands, so it has the widest column and the largest figure.
+        let first = if slim { inner.width() / 4.0 } else { inner.width() * 0.22 };
+        for (index, (label, value, color)) in tiles.iter().enumerate() {
+            let closing = index == 3;
+            let left = inner.min.x + first * index as f32;
+            let rect = egui::Rect::from_min_max(egui::pos2(left, panel.min.y), egui::pos2(if closing { inner.max.x } else { left + first - SP2 }, panel.min.y + figures_h));
+            let p = ui.painter().with_clip_rect(rect.expand2(Vec2::new(2.0, 0.0)));
+            let caption = ts(CAPTION).resolve(ui.style());
+            let label_ink = theme::legible(c.muted, c.ground);
+            let name = p.layout_no_wrap((*label).to_string(), caption.clone(), label_ink);
+            let size = match (slim, closing) { (true, false) => 15.0, (true, true) => 17.0, (false, false) => 19.0, (false, true) => 28.0 };
+            let room = if slim { (rect.width() - name.size().x - SP2).min(rect.width() * 0.62) } else { rect.width() };
+            let mut job = egui::text::LayoutJob::simple_singleline(money(*value, true), theme::wide(size), theme::legible(*color, c.ground));
+            job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+            let amount = p.layout_job(job);
+            let ink = theme::legible(*color, c.ground);
+            // Align visible ink, including glyphs whose bearings extend past the logical advance.
+            let amount_x = if closing { rect.max.x - amount.mesh_bounds.max.x - 1.0 } else if slim { rect.min.x + name.size().x + SP2 } else { rect.min.x };
+            if slim {
+                let mid = rect.center().y;
+                let name_x = if closing { (amount_x - SP2 - name.size().x).max(rect.min.x) } else { rect.min.x };
+                p.galley(egui::pos2(name_x, mid - name.size().y / 2.0), name, label_ink);
+                p.galley(egui::pos2(amount_x, mid - amount.mesh_bounds.center().y), amount, ink);
+            } else {
+                let mut name_x = if closing { rect.max.x - name.size().x } else { rect.min.x };
+                let name_y = panel.min.y + 11.0;
                 let delta = q.closing - q.opening;
-                let response = card.inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
-                    let size = Vec2::new((width - 20.0 - 2.0 * card.stroke.width).max(80.0), 22.0);
-                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                    let p = ui.painter().with_clip_rect(rect);
-                    let value_size = if hero { 19.0 } else { 17.0 };
-                    let mut amount_job = egui::text::LayoutJob::simple_singleline(money(*value, true), egui::FontId::new(value_size, egui::FontFamily::Name("semi".into())), *color);
-                    amount_job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() * 0.58);
-                    let amount = p.layout_job(amount_job);
-                    let amount_w = amount.size().x.max(amount.mesh_bounds.width()) + 2.0;
-                    let amount_rect = egui::Rect::from_min_max(egui::pos2(rect.max.x - amount_w, rect.min.y), rect.max);
-                    let mut name_right = (amount_rect.min.x - 8.0).max(rect.min.x);
-                    let label_w = p.layout_no_wrap((*label).to_string(), ts(CAPTION).resolve(ui.style()), t.text_muted).size().x;
-                    // Net change since opening, as an arrow + amount, when it fits beside the label.
-                    if hero && delta.abs() >= 0.005 {
-                        let (icon, col) = if delta > 0.0 { (ph::ARROW_UP, t.positive) } else { (ph::ARROW_DOWN, t.negative) };
-                        let g = p.layout_no_wrap(format!("{icon} {}", money(delta.abs(), true)), ts(CAPTION).resolve(ui.style()), col);
-                        if label_w + 10.0 + g.size().x <= name_right - rect.min.x {
-                            let left = name_right - g.size().x;
-                            p.galley(egui::pos2(left, rect.center().y - g.size().y / 2.0), g, col);
-                            name_right = left - 8.0;
-                        }
-                    }
-                    let name_rect = egui::Rect::from_min_max(rect.min, egui::pos2(name_right, rect.max.y));
-                    let mut name = egui::text::LayoutJob::simple_singleline((*label).to_string(), ts(CAPTION).resolve(ui.style()), t.text_muted);
-                    name.wrap = egui::text::TextWrapping::truncate_at_width(name_rect.width());
-                    let name = p.layout_job(name);
-                    p.with_clip_rect(name_rect).galley(egui::pos2(name_rect.min.x, rect.center().y - name.size().y / 2.0), name, t.text_muted);
-                    // Align visible ink, including glyphs whose bearings extend past the logical advance.
-                    let pos = egui::pos2(rect.max.x - amount.mesh_bounds.max.x - 1.0, rect.center().y - amount.mesh_bounds.center().y);
-                    p.with_clip_rect(amount_rect).galley(pos, amount, *color);
-                });
-                if index == 1 || index == 2 {
-                    let r = response.response.rect;
-                    ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y + 6.0), egui::pos2(r.min.x + 3.0, r.max.y - 6.0)), 1.5, *color);
+                // Net change since opening, as an arrow and amount, before the closing label.
+                if closing && delta.abs() >= 0.005 {
+                    let (icon, col) = if delta > 0.0 { (ph::ARROW_UP, c.money_in) } else { (ph::ARROW_DOWN, c.ink) };
+                    let change = p.layout_no_wrap(format!("{icon} {}", money(delta.abs(), true)), caption, col);
+                    p.galley(egui::pos2(rect.max.x - change.size().x, name_y), change.clone(), col);
+                    name_x -= change.size().x + 10.0;
                 }
-                // Each tile is one Tab stop with its own id. Interacting through the frame's response
-                // instead registered it twice (hover, then the context menu's click), so the tile
-                // surrendered keyboard focus every frame and Tab restarted at the header.
-                let tile = ui.interact(response.response.rect, ui.id().with(("summary_tile", index)), Sense::click());
-                if tile.has_focus() {
-                    ui.painter().rect_stroke(tile.rect.expand(1.0), theme::RADIUS + 1, Stroke::new(2.0_f32, t.accent), StrokeKind::Outside);
-                }
-                let editable = index == 0 || index == 3;
-                tile.widget_info(|| if editable { egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{label}: {}. Click to edit balance", money(*value, true))) }
-                    else { egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{label}: {}", money(*value, true))) });
-                if editable {
-                    let mut date = self.cur;
-                    if index == 0 { date.add(Field::Day, -1); } else { date.set(Field::Day, date.max_day()); }
-                    tile.context_menu(|ui| {
-                        if ui.button("Edit balance").clicked() { action = Some(calendar::Action::EditBalance(date.get())); ui.close(); }
-                    });
-                    if tile.clicked() { action = Some(calendar::Action::EditBalance(date.get())); }
-                }
-                let tile = if editable { tile.on_hover_cursor(egui::CursorIcon::PointingHand) } else { tile };
-                // With cents hidden the calendar shows whole dollars; say so where the tile's cents are explained.
-                let precision = if self.cfg.show_decimals_in_cv { String::new() } else { "\nCalendar shows whole dollars; View > Show cents".to_string() };
-                let edit = if editable { "Click to set what the bank shows\n" } else { "" };
-                tile.on_hover_text(format!("{edit}{label}: {}\nNet change: {}\nLowest balance: {}\nAverage balance: {}\nHighest balance: {}{precision}",
-                    money(*value, true), money(q.closing - q.opening, true), money(q.min, true), money(q.avg, true), money(q.max, true)));
+                p.galley(egui::pos2(name_x, name_y), name, label_ink);
+                p.galley(egui::pos2(amount_x, panel.min.y + if closing { 44.0 } else { 41.0 } - amount.mesh_bounds.center().y), amount, ink);
             }
-        });
-        if let Some(note) = q.corrections_note() { ui.label(RichText::new(note).text_style(ts(CAPTION)).color(t.text_muted)); }
+            // Each figure is one Tab stop with its own id.
+            let tile = ui.interact(rect, ui.id().with(("summary_tile", index)), Sense::click());
+            if tile.has_focus() {
+                ui.painter().rect_stroke(rect.expand2(Vec2::new(6.0, -4.0)), 8, Stroke::new(2.0_f32, c.crest), StrokeKind::Inside);
+            }
+            let editable = index == 0 || index == 3;
+            tile.widget_info(|| if editable { egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{label}: {}. Click to edit balance", money(*value, true))) }
+                else { egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{label}: {}", money(*value, true))) });
+            if editable {
+                let mut date = self.cur;
+                if index == 0 { date.add(Field::Day, -1); } else { date.set(Field::Day, date.max_day()); }
+                tile.context_menu(|ui| {
+                    if ui.button("Edit balance").clicked() { action = Some(calendar::Action::EditBalance(date.get())); ui.close(); }
+                });
+                if tile.clicked() { action = Some(calendar::Action::EditBalance(date.get())); }
+            }
+            let tile = if editable { tile.on_hover_cursor(egui::CursorIcon::PointingHand) } else { tile };
+            // With cents hidden the calendar shows whole dollars; say so where the tile's cents are explained.
+            let precision = if self.cfg.show_decimals_in_cv { String::new() } else { "\nCalendar shows whole dollars; View > Show cents".to_string() };
+            let edit = if editable { "Click to set what the bank shows\n" } else { "" };
+            tile.on_hover_text(format!("{edit}{label}: {}\nNet change: {}\nLowest balance: {}\nAverage balance: {}\nHighest balance: {}{precision}",
+                money(*value, true), money(q.closing - q.opening, true), money(q.min, true), money(q.avg, true), money(q.max, true)));
+        }
+        if let Some(note) = q.corrections_note() { ui.label(RichText::new(note).text_style(ts(CAPTION)).color(theme::legible(t.text_muted, t.bg))); }
         action
     }
 
@@ -1683,30 +1667,29 @@ impl App {
         let mut to_remove: Option<String> = None;
         ui.vertical_centered(|ui| {
             ui.add_space((h * 0.10).max(SP3));
-            // A dashed accent outline invites a drop anywhere inside it.
-            let width = 440.0_f32.min(ui.available_width() - SP3 * 2.0).max(240.0);
-            let (zone, _) = ui.allocate_exact_size(Vec2::new(width, 280.0), Sense::hover());
+            let width = 520.0_f32.min(ui.available_width() - SP3 * 2.0).max(240.0);
+            let (zone, _) = ui.allocate_exact_size(Vec2::new(width, 172.0), Sense::hover());
+            // The water rises to meet a file held over the window.
             let hovering_file = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-            ui.painter().rect_filled(zone, theme::RADIUS, tint(t.bg, t.accent, if hovering_file { 0.12 } else { 0.04 }));
-            let corners = [zone.left_top(), zone.right_top(), zone.right_bottom(), zone.left_bottom(), zone.left_top()];
-            for shape in egui::Shape::dashed_line(&corners, Stroke::new(1.5_f32, tint(t.bg, t.accent, 0.6)), 7.0, 5.0) { ui.painter().add(shape); }
-            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(zone.shrink(SP3)).layout(Layout::top_down(Align::Center)));
-            inner.add_space(SP1);
-            let (circle, _) = inner.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-            inner.painter().circle_filled(circle.center(), 28.0, tint(t.bg, t.accent, 0.16));
-            inner.painter().text(circle.center(), Align2::CENTER_CENTER, ph::CALENDAR_DOTS, egui::FontId::new(30.0, egui::FontFamily::Proportional), t.accent);
-            inner.label(RichText::new("Start or open a budget").text_style(ts(TITLE)));
-            inner.label(RichText::new("Create a new budget, or drop a .bgt file here to open one.").color(t.text_muted));
-            inner.add_space(SP1);
+            tide::calm(ui, zone, if hovering_file { 0.44 } else { 0.24 }, &t);
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(zone.shrink2(Vec2::new(SP4, 22.0))).layout(Layout::top_down(Align::Min)));
+            inner.label(RichText::new("Start or open a budget").font(theme::wide(24.0)).color(t.tide.ink));
+            inner.label(RichText::new("See what is left in the account on every day of the month.").color(t.tide.muted));
+            ui.add_space(SP2);
+            let (row, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)));
             // A first-time user has no file yet, so starting one is the main action; opening is beside it.
             if theme::primary_button(&mut inner, format!("{}  Start a new budget…", ph::PLUS), &t).on_hover_text("Choose where to save it, then add your balance and payments").clicked() { self.new_budget_dialog(); }
-            inner.add_space(SP1);
             if theme::secondary_button(&mut inner, format!("{}  Open…", ph::FOLDER_OPEN), &t).on_hover_text("Ctrl+O").clicked() { self.open_dialog(); }
+            inner.add_space(SP1);
+            inner.label(RichText::new("or drop a .bgt file here").color(theme::legible(t.text_muted, t.bg)));
 
             let recent: Vec<String> = self.cfg.recent_file.clone();
             if !recent.is_empty() {
                 ui.add_space(SP3);
-                ui.label(RichText::new("RECENT").text_style(ts(CAPTION)).color(t.text_muted));
+                let (row, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+                ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)))
+                    .label(RichText::new("Recent budgets").text_style(ts(SEMI)).color(t.text_muted));
                 ui.add_space(SP1);
                 for r in recent.iter().take(6) {
                     let path = Path::new(r);
@@ -1795,7 +1778,8 @@ impl App {
         let Some(b) = self.banner.clone() else { return };
         let t = self.t.clone();
         let (mut dismiss, mut open, mut restore) = (false, false, false);
-        Frame::new().fill(tint(t.surface, t.negative, 0.1)).stroke(Stroke::new(1.0_f32, tint(t.surface, t.negative, 0.4))).corner_radius(theme::RADIUS).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+        Frame::new().fill(tint(t.surface, t.negative, 0.1)).stroke(Stroke::new(1.0_f32, tint(t.surface, t.negative, 0.4))).corner_radius(theme::RADIUS).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
             ui.horizontal_top(|ui| {
                 ui.label(RichText::new(ph::WARNING_CIRCLE).text_style(ts(ICON)).color(t.negative));
                 // Close button on the far right; the message column takes the rest.
@@ -1845,7 +1829,7 @@ impl App {
             Frame::new().fill(bg).corner_radius(theme::RADIUS).inner_margin(Margin::symmetric(14, 10)).shadow(ctx.style().visuals.popup_shadow).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let icon = if toast.error { ph::WARNING_CIRCLE } else { ph::CHECK_CIRCLE };
-                    ui.label(RichText::new(icon).text_style(ts(ICON)).color(if toast.error { t.negative } else { t.positive }));
+                    ui.label(RichText::new(icon).text_style(ts(ICON)).color(if toast.error { t.tide.trouble } else { t.tide.money_in }));
                     ui.label(RichText::new(&toast.text).color(fg));
                 });
             });
@@ -1900,7 +1884,7 @@ impl App {
             ui.label(RichText::new("Password required").text_style(ts(TITLE)));
             ui.label(RichText::new(line).color(t.text_muted));
             ui.add_space(SP2);
-            let r = ui.add_enabled(!busy, TextEdit::singleline(pw).password(true).desired_width(f32::INFINITY).hint_text("Password"));
+            let r = ui.add_enabled(!busy, theme::input(TextEdit::singleline(pw)).password(true).desired_width(f32::INFINITY).hint_text(theme::hint(&t, "Password")));
             accessible_name(ctx, &r, "Budget password");
             file_password::forget_history(ctx, &r);
             // Nothing typed is nothing to try: Unlock and Enter wait for a password.
@@ -2669,7 +2653,7 @@ impl App {
             ui.add(egui::Label::new(RichText::new("Days that close below this balance are marked Low on the calendar.").color(t.text_muted)).wrap());
             ui.add_space(SP2);
             let label = ui.label(RichText::new("Warn below").strong());
-            let input = ui.add(TextEdit::singleline(&mut state.text).id_salt("low_balance_amount").desired_width(f32::INFINITY).hint_text("0.00")).labelled_by(label.id);
+            let input = ui.add(theme::input(TextEdit::singleline(&mut state.text)).id_salt("low_balance_amount").desired_width(f32::INFINITY).hint_text(theme::hint(&t, "0.00"))).labelled_by(label.id);
             if std::mem::take(&mut state.focus) { input.request_focus(); }
             apply = editor::submitted(ui, &input);
             if let Some(error) = &state.error { ui.add_space(SP1); ui.add(egui::Label::new(RichText::new(error).color(t.negative)).wrap()); }
@@ -2708,6 +2692,7 @@ impl App {
             ];
             // The list scrolls where the window is too short for it, so Close is always on screen.
             egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 180.0).max(120.0)).show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
             egui::Grid::new("shortcut_grid").num_columns(2).spacing([SP3, 8.0]).show(ui, |ui| {
                 for (combo, what) in ROWS {
                     ui.horizontal(|ui| {
@@ -2738,14 +2723,13 @@ impl App {
             ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 420.0));
             ui.label(RichText::new("Calendar legend").text_style(ts(TITLE)));
             ui.add_space(SP2);
-            egui::Grid::new("legend_grid").num_columns(2).spacing([SP3, 10.0]).show(ui, |ui| {
-                for (kind, what) in calendar::LEGEND {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 16.0), Sense::hover());
+            for (kind, what) in calendar::LEGEND {
+                ui.horizontal_top(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 18.0), Sense::hover());
                     calendar::paint_marker(ui.painter(), rect.center(), *kind, &t);
-                    ui.label(RichText::new(*what).color(t.text));
-                    ui.end_row();
-                }
-            });
+                    ui.add(egui::Label::new(RichText::new(*what).color(t.text)).wrap());
+                });
+            }
             ui.add_space(SP3);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::primary_button(ui, "Close", &t).clicked() { close = true; }
@@ -2775,12 +2759,17 @@ impl App {
                     for line in version::history().lines().map(str::trim).filter(|line| !line.is_empty()) {
                         if let Some(heading) = line.strip_prefix("## ") {
                             ui.add_space(SP2);
-                            ui.label(RichText::new(heading).strong().color(t.text));
+                            // "[0.14.0] - 2026-12-21"
+                            let (release, date) = heading.split_once("] - ").unwrap_or((heading, ""));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(release.trim_start_matches('[')).text_style(ts(SECTION)).color(t.text));
+                                ui.label(RichText::new(date).color(t.text_muted));
+                            });
                         } else if let Some(heading) = line.strip_prefix("### ") {
                             ui.label(RichText::new(heading).strong().color(t.text_muted));
                         } else if !line.starts_with("# ") {
-                            let text = line.strip_prefix("- ").map_or_else(|| line.to_string(), |bullet| format!("• {bullet}"));
-                            ui.add(egui::Label::new(RichText::new(text).color(t.text_muted)).wrap());
+                            let text = line.strip_prefix("- ").unwrap_or(line);
+                            ui.add(egui::Label::new(bold_spans(ui, text, t.text_muted, t.text)).wrap());
                         }
                     }
                 });
@@ -2794,6 +2783,48 @@ impl App {
         });
         if close || response.should_close() { self.dialogs.about = false; }
     }
+}
+
+/// The search field of both pages: a magnifying glass, the text and, once something is typed, an × that clears it.
+/// Escape clears it too while `escape` allows. Returns the field and whether it was just cleared.
+#[allow(clippy::too_many_arguments)]
+fn search_box(ui: &mut egui::Ui, t: &Tokens, width: f32, edge: egui::Color32, text: &mut String, id: impl std::hash::Hash, name: &str, focus: &mut bool, escape: bool) -> (egui::Response, bool) {
+    let active = !text.trim().is_empty();
+    let mut cleared = false;
+    let response = Frame::new().fill(t.surface).stroke(Stroke::new(1.0_f32, edge)).corner_radius(theme::RADIUS_INPUT).inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| {
+        ui.set_width(width);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = SP2;
+            ui.label(RichText::new(ph::MAGNIFYING_GLASS).text_style(ts(ICON)).color(t.text_muted));
+            let field = ui.add(TextEdit::singleline(text).id_source(id).frame(false).hint_text(theme::hint(t, name)).desired_width(width - 62.0));
+            accessible_name(ui.ctx(), &field, name);
+            note_text_focus(ui.ctx(), &field);
+            if std::mem::take(focus) { field.request_focus(); }
+            if active && escape && (field.has_focus() || field.lost_focus())
+                && !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.key_pressed(Key::Escape)) {
+                field.request_focus();
+                cleared = true;
+            }
+            if active {
+                let clear = ui.add(Button::new(RichText::new(ph::X).text_style(ts(ICON)).color(t.text_muted)).frame(false));
+                accessible_name(ui.ctx(), &clear, "Clear search");
+                cleared |= clear.on_hover_text("Clear search").clicked();
+            }
+            field
+        }).inner
+    }).inner;
+    if cleared { text.clear(); }
+    (response, cleared)
+}
+
+/// Text with `**bold**` spans, as the version history is written.
+fn bold_spans(ui: &egui::Ui, text: &str, plain: egui::Color32, bold: egui::Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    for (index, part) in text.split("**").enumerate() {
+        let (style, color) = if index % 2 == 1 { (ts(SEMI), bold) } else { (egui::TextStyle::Body, plain) };
+        job.append(&part.replace('`', ""), 0.0, egui::TextFormat::simple(style.resolve(ui.style()), color));
+    }
+    job
 }
 
 /// "3 days ago" style age of a file timestamp.
@@ -2832,7 +2863,7 @@ fn menu_btn(label: &str, shortcut: &str) -> Button<'static> { Button::new(label.
 fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str) -> egui::Response { ui.add(menu_btn(label, shortcut)) }
 
 fn icon_button(ui: &mut egui::Ui, icon: &str, name: &str) -> egui::Response {
-    let response = ui.add(Button::new(RichText::new(icon).text_style(ts(ICON))).min_size(Vec2::new(28.0, 28.0)));
+    let response = theme::quiet_button(ui, Button::new(RichText::new(icon).text_style(ts(ICON))).min_size(Vec2::new(28.0, 28.0)));
     accessible_name(ui.ctx(), &response, name);
     response
 }
@@ -2876,44 +2907,39 @@ impl App {
         self.ensure_view();
         let t = self.t.clone();
         egui::TopBottomPanel::top("header").show_separator_line(false)
-            .frame(Frame::new().fill(t.surface).inner_margin(Margin { left: 16, right: 16, top: 6, bottom: 6 }))
-            .show(ctx, |ui| {
-                self.header(ui);
-                let r = ui.max_rect();
-                ui.painter().hline(egui::Rangef::new(r.min.x - 16.0, r.max.x + 16.0), r.max.y + 5.5, Stroke::new(1.0_f32, t.border));
-            });
+            .frame(Frame::new().fill(t.bg).inner_margin(Margin { left: 16, right: 16, top: 6, bottom: 0 }))
+            .show(ctx, |ui| self.header(ui));
         let has_db = self.db.is_some();
         // The footer is added before the summary panel so it spans the full window width
         // (egui gives the full width to whichever panel is added first).
-        egui::TopBottomPanel::bottom("status").show_separator_line(true)
-            .frame(Frame::new().fill(t.surface).inner_margin(Margin::symmetric(16, 3))).show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("status").show_separator_line(false)
+            .frame(Frame::new().fill(t.bg).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 5 })).show(ctx, |ui| {
                 ui.spacing_mut().interact_size.y = 16.0;
                 ui.horizontal(|ui| {
+                    // Space, not punctuation, separates the notes.
+                    ui.spacing_mut().item_spacing.x = 18.0;
                     if let Some(db) = &self.db {
                         ui.label(RichText::new(format!("{} {}", db.size(), payment_list::payments_noun(db.size()))).text_style(ts(CAPTION)).color(t.text_muted));
                         if self.filter.is_some() && !self.show_payments {
                             // The count of a search takes the accent, so a narrowed grid is not missed.
-                            if let Some(view) = &self.view { ui.label(RichText::new(format!("·  {} of {} transactions", view.shown, view.total)).text_style(ts(CAPTION)).color(t.accent)); }
+                            if let Some(view) = &self.view { ui.label(RichText::new(format!("{} of {} transactions", view.shown, view.total)).text_style(ts(CAPTION)).color(t.accent)); }
                         }
-                        ui.label(RichText::new("·").color(t.text_faint));
                         let saved = self.sharing.status(self.dirty).unwrap_or_else(|| if self.dirty { "Changes waiting to be saved".into() } else { "All changes saved".into() });
-                        ui.label(RichText::new(saved).text_style(ts(CAPTION)).color(if self.dirty { theme::legible(t.important, t.surface) } else { t.text_muted }));
+                        ui.label(RichText::new(saved).text_style(ts(CAPTION)).color(if self.dirty { t.text } else { t.text_muted }));
                         // The calendar's gestures have no other cue; the wide window names all three.
                         let crowded = ctx.content_rect().width() < 1000.0 && (self.dirty || self.filter.is_some() || self.sharing.document.is_some());
                         if !self.show_payments && !crowded {
-                            let hint = if ctx.content_rect().width() >= 1200.0 { "Double-click a day to add · Drag a payment to move · Right-click for more" }
-                                else { "Double-click a day to add · Right-click for more" };
-                            ui.label(RichText::new("·").color(t.text_faint));
+                            let hint = if ctx.content_rect().width() >= 1200.0 { "Double-click a day to add, drag a payment to move it, right-click for more" }
+                                else { "Double-click a day to add, right-click for more" };
                             ui.label(RichText::new(hint).text_style(ts(CAPTION)).color(t.text_muted));
                         }
                     } else if self.opening.is_none() { ui.label(RichText::new("Open a budget to get started").text_style(ts(CAPTION)).color(t.text_muted)); }
                     if let Some(opening) = &self.opening {
-                        if self.db.is_some() { ui.label(RichText::new("·").color(t.text_faint)); }
                         ui.label(RichText::new(format!("Opening {}…", file_name(&opening.path))).text_style(ts(CAPTION)).color(t.text_muted));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Added right to left: label first, then the keycaps from the last key to the first.
-                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         for (i, (combo, label)) in [("F1", "Shortcuts"), ("Ctrl+F", "Search"), ("Ctrl+S", "Save")].iter().enumerate() {
                             if i > 0 { ui.add_space(SP2); }
                             ui.label(RichText::new(*label).text_style(ts(CAPTION)).color(t.text_muted));
@@ -3524,12 +3550,12 @@ mod lifecycle_tests {
                 "the compact full app must show at least two payments on busy day {date}");
         }
         let amounts = ["−150", "−151", "−152", "−153", "−154"];
+        let baseline = |text: &egui::epaint::TextShape| text.pos.y + text.galley.rows[0].pos.y + text.galley.rows[0].glyphs[0].pos.y;
         for (name, _) in texts.iter().filter(|(text, _)| text.galley.job.text.starts_with("Bill ")) {
             let number: usize = name.galley.job.text.rsplit('-').next().unwrap().parse().unwrap();
-            let name_y = name.pos.y + name.galley.mesh_bounds.center().y;
             assert!(texts.iter().any(|(amount, _)| amount.galley.job.text.starts_with(amounts[number]) &&
-                (amount.pos.y + amount.galley.mesh_bounds.center().y - name_y).abs() <= 1.0),
-                "{} must have its amount on the same line", name.galley.job.text);
+                (baseline(amount) - baseline(name)).abs() < 0.01),
+                "{} must have its amount on the same baseline", name.galley.job.text);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -5127,7 +5153,7 @@ mod lifecycle_tests {
         app.set_filter();
         let mut texts = Vec::new();
         for _ in 0..3 { texts = rendered_text(&frame(&mut app, &ctx, vec![], false)); }
-        assert!(shown(&texts, "Showing 5 of 23 · Bill 8"), "the chip says what is shown: {:?}", texts.iter().map(|(t, _)| &t.galley.job.text).collect::<Vec<_>>());
+        assert!(shown(&texts, "Showing 5 of 23: Bill 8"), "the chip says what is shown: {:?}", texts.iter().map(|(t, _)| &t.galley.job.text).collect::<Vec<_>>());
         let (count, _) = texts.iter().find(|(t, _)| t.galley.job.text.contains("5 of 23 transactions")).expect("the footer count");
         assert_eq!(count.galley.job.sections[0].format.color, app.t.accent, "the footer count takes the accent colour");
         let clear = text_center(&texts, |s| s == "×").expect("the chip's clear button");
@@ -5147,7 +5173,7 @@ mod lifecycle_tests {
         let mut output = ctx.run(window(900.0, 600.0), |ctx| app.render(ctx));
         for _ in 0..2 { output = ctx.run(window(900.0, 600.0), |ctx| app.render(ctx)); }
         let texts = rendered_text(&output);
-        assert!(shown(&texts, "Showing 5 of 23 · Bill 8"), "the chip is shown");
+        assert!(shown(&texts, "Showing 5 of 23: Bill 8"), "the chip is shown");
         // October 2026 ends on the 31st in the fifth week: its day number must stay above the footer.
         let last_day = texts.iter().find(|(t, _)| t.galley.job.text == "31").map(|(t, _)| ink(t)).expect("the 31st is drawn");
         assert!(last_day.max.y <= 600.0 - 30.0, "the 31st sits above the footer: {last_day:?}");
@@ -5295,8 +5321,8 @@ mod lifecycle_tests {
         app.dirty = false;
         let ctx = gui(&app);
         for (width, hint) in [
-            (1400.0, "Double-click a day to add · Drag a payment to move · Right-click for more"),
-            (900.0, "Double-click a day to add · Right-click for more"),
+            (1400.0, "Double-click a day to add, drag a payment to move it, right-click for more"),
+            (900.0, "Double-click a day to add, right-click for more"),
         ] {
             let mut output = ctx.run(window(width, 600.0), |ctx| app.render(ctx));
             for _ in 0..2 { output = ctx.run(window(width, 600.0), |ctx| app.render(ctx)); }

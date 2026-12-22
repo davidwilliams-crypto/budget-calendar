@@ -34,6 +34,31 @@ const measure=()=>{
  }
  return {measured,faint:[...faint]};
 };
+// The water is a drawing, which the measure above cannot see: check it lies behind its own week only, and that the
+// day numbers stay readable where it covers them.
+const watered=async(page,scheme)=>{
+ const {bands,faint}=await page.evaluate(()=>{
+  const box=e=>e.getBoundingClientRect(),days=[...document.querySelectorAll('.day')],weeks=[...document.querySelectorAll('.week')];
+  const rows=[...new Set(days.map(d=>Math.round(box(d).top)))];
+  const bands=weeks.map((w,i)=>{const day=days.find(d=>Math.round(box(d).top)===rows[i]);return Math.abs(box(w).top-box(day).top)<1&&Math.abs(box(w).height-box(day).height)<1&&box(w.querySelector('path')).bottom>box(w).bottom-2});
+  const rgb=c=>c.match(/[\d.]+/g).slice(0,3).map(Number),light=c=>{const [r,g,b]=rgb(c).map(v=>{v/=255;return v<=.03928?v/12.92:((v+.055)/1.055)**2.4});return .2126*r+.7152*g+.0722*b};
+  const water=light(getComputedStyle(document.querySelector('.week path')).fill);
+  const faint=days.filter(d=>!d.matches('.selected,.negative,.today')).map(d=>{const ink=light(getComputedStyle(d).color);return (Math.max(ink,water)+.05)/(Math.min(ink,water)+.05)}).filter(r=>r<4.5);
+  return {bands,rows:rows.length,faint};
+ });
+ assert.ok(bands.length>=4&&bands.every(Boolean),`${scheme} calendar: each week holds its own water, got ${bands}`);
+ assert.deepEqual(faint,[],`${scheme} calendar: numbers over the water`);
+};
+// A finger on the water reads another day; lifting it returns to today.
+const scrubbed=async page=>{
+ const amount=page.locator('#tide-amount'),label=page.locator('#tide-label'),before=await amount.innerText();
+ assert.equal(await label.innerText(),'Closing balance today');
+ const box=await page.locator('#tide').boundingBox();
+ await page.mouse.move(box.x+box.width*.27,box.y+box.height/2);
+ assert.match(await label.innerText(),/^Closing balance (?!today).*\d/);assert.notEqual(await amount.innerText(),before,'another day has another balance');
+ await page.mouse.move(box.x+box.width/2,box.y-200);
+ assert.equal(await label.innerText(),'Closing balance today');assert.equal(await amount.innerText(),before);
+};
 try{
  const owner=await request('/setup',{setupToken:setup,username:'appearance-owner',password});
  const id=crypto.randomUUID(),recovery=generateRecoveryKey(),key=await importRecoveryKey(recovery),today=householdToday('America/Halifax');
@@ -51,14 +76,18 @@ try{
   const readable=async screen=>{const {measured,faint}=await page.evaluate(measure);assert.ok(measured>4,`${colorScheme} ${screen}: only ${measured} texts measured`);assert.deepEqual(faint,[],`${colorScheme} ${screen}`)};
   await page.goto(origin);await page.locator('#auth-form').waitFor();
   const shown=await page.evaluate(()=>getComputedStyle(document.documentElement).backgroundColor);
-  assert.equal(shown==='rgb(243, 247, 244)',colorScheme==='light','the page follows the phone\'s appearance');
+  assert.equal(shown==='rgb(230, 238, 241)',colorScheme==='light','the page follows the phone\'s appearance');
   await readable('sign-in');
   await page.getByLabel('Username',{exact:true}).fill('appearance-owner');await page.locator('input[name=password]').fill(password);await page.getByRole('button',{name:'Sign in',exact:false}).click();
   await page.getByRole('button',{name:'Use the recovery key instead'}).click();await readable('unlock');
   await page.getByLabel('Recovery key',{exact:true}).fill(recovery);await page.getByRole('button',{name:'Unlock budget',exact:true}).click();
-  await page.getByRole('heading',{name:'Today',exact:true}).waitFor();await readable('Today');
-  for(const name of ['Calendar','Activity','Settings']){await page.locator('.nav-item',{hasText:name}).click();await page.locator('.nav-item.active',{hasText:name}).waitFor();await readable(name)}
-  await page.locator('.nav-item',{hasText:'Today'}).click();await page.locator('[data-action=entry]').first().click();await readable('entry');
+  await page.getByRole('heading',{name:'Today',exact:true}).waitFor();
+  assert.ok(await page.evaluate(()=>document.querySelector('#tide').getAnimations({subtree:true}).length>0),'the water rises when the app opens');
+  await readable('Today');
+  await scrubbed(page);
+  for(const name of ['Calendar','Activity','Settings']){await page.locator('.nav-item',{hasText:name}).click();await page.locator('.nav-item.active',{hasText:name}).waitFor();await readable(name);if(name==='Calendar')await watered(page,colorScheme)}
+  await page.waitForTimeout(1300);await page.locator('.nav-item',{hasText:'Today'}).click();assert.equal(await page.evaluate(()=>document.querySelector('#tide').getAnimations({subtree:true}).length),0,'and only then');
+  await page.locator('[data-action=entry]').first().click();await readable('entry');
   await page.getByRole('button',{name:'Edit entry'}).click();await readable('editor');
   await page.locator('#sheet input[name=amount]').fill('9');await page.getByRole('button',{name:'Close dialog'}).click();await readable('discard question');
   await page.getByRole('button',{name:'Discard draft'}).click();

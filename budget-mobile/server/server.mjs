@@ -19,7 +19,7 @@ const KDF = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const MIME = { '.html': 'text/html; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json',
   '.webmanifest': 'application/manifest+json', '.wasm': 'application/wasm', '.svg': 'image/svg+xml',
-  '.png': 'image/png', '.ico': 'image/x-icon', '.webp': 'image/webp' };
+  '.png': 'image/png', '.ico': 'image/x-icon', '.webp': 'image/webp', '.woff2': 'font/woff2' };
 const hash = value => createHash('sha256').update(value).digest('hex');
 const opaqueToken = () => randomBytes(32).toString('base64url');
 class HttpError extends Error {

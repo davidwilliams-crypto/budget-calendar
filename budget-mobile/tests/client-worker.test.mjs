@@ -65,7 +65,8 @@ test('the cache name ignores line endings, and the check notices a stale stamp',
 test('every deployable file is precached, or stamping refuses',async()=>{
  const directory=await copy('shell');stamp(directory);await writeFile(join(directory,'forgotten.mjs'),'export {};\n');assert.throws(()=>stamp(directory),/forgotten\.mjs/);
  const listed=[...(await readFile(join(source,'sw.js'),'utf8')).matchAll(/'\.\/([^']+)'/g)].map(m=>m[1]);
- for(const name of await readdir(source))if(name!=='sw.js')assert.ok(listed.includes(name),name);
+ // The font licence ships with the app, but nothing on the phone reads it.
+ for(const name of await readdir(source))if(!['sw.js','archivo-license.txt'].includes(name))assert.ok(listed.includes(name),name);
 });
 test('the worker, page and modules are revalidated without intermediary transformations',async()=>{
  const directory=await copy('headers'),data=resolve(directory,'..',`client-worker-data-${randomUUID()}`);await mkdir(data,{recursive:true});

@@ -2,3 +2,5 @@
 *.bgt -text
 *.txt -text
 *.bmp -text
+*.ttf binary
+*.woff2 binary

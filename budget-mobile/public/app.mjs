@@ -1,3 +1,4 @@
+import { calmWater, levelOf, tidePanel, tideWeeks } from './tide.mjs';
 import {
   api as request,
   checkedAccount,
@@ -378,7 +379,7 @@ function watchWorker(registration) {
   };
 }
 function authView() {
-  root.innerHTML = `<main class="auth-shell"><div class="auth-hero"><img src="./icon-192.png" width="70" height="70" alt=""><p class="eyebrow">Budget Calendar · Household</p><h1>A little clarity.<br>For every day.</h1><p class="lead">Your plans, bills, and everyday spending.<br>One private budget, together.</p></div><div class="tabs" role="tablist" aria-label="Account action">${[
+  root.innerHTML = `<main class="auth-shell"><div class="tide-card auth-hero"><div class="auth-title"><img src="./icon-192.png" width="44" height="44" alt=""><h1>Budget Calendar</h1></div><p>See what is left in the account on every day, together with your household.</p><div class="tide-box">${calmWater()}</div></div><div class="tabs" role="tablist" aria-label="Account action">${[
     ['login', 'Sign in'],
     ['join', 'Join household'],
     ['setup', 'First setup']
@@ -397,7 +398,7 @@ function authView() {
     )
     .join(
       ''
-    )}</div><form id="auth-form">${authMode === 'setup' ? '<label>Server setup token<input name="setupToken" required autocomplete="off" type="password"><small>Supplied by the person hosting your private service.</small></label>' : ''}${authMode === 'join' ? '<label>Invitation code<input name="code" required autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"><small>Use the private code shared by your household owner.</small></label>' : ''}<label>Username<input name="username" required autocomplete="username" maxlength="128" placeholder="you@example.com" autocapitalize="none" autocorrect="off" spellcheck="false"></label><label>Password<input name="password" type="password" required minlength="12" maxlength="256" autocomplete="${authMode === 'login' ? 'current-password' : 'new-password'}">${authMode === 'login' ? '' : '<small>At least 12 characters.</small>'}</label><p class="form-error" role="alert">${esc(authError)}</p><button class="primary wide" type="submit">${authMode === 'login' ? 'Sign in' : authMode === 'join' ? 'Create account & join' : 'Create owner account'} <span aria-hidden="true">→</span></button></form><p class="help">${authMode === 'join' ? 'Already have an account? Sign in, then accept the invitation in Settings.' : 'Each household member uses their own account.'} Budget contents are encrypted on your device. Unlock new devices with your household passcode.</p></main>`;
+    )}</div><form id="auth-form">${authMode === 'setup' ? '<label>Server setup token<input name="setupToken" required autocomplete="off" type="password"><small>Supplied by the person hosting your private service.</small></label>' : ''}${authMode === 'join' ? '<label>Invitation code<input name="code" required autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"><small>Use the private code shared by your household owner.</small></label>' : ''}<label>Username<input name="username" required autocomplete="username" maxlength="128" placeholder="you@example.com" autocapitalize="none" autocorrect="off" spellcheck="false"></label><label>Password<input name="password" type="password" required minlength="12" maxlength="256" autocomplete="${authMode === 'login' ? 'current-password' : 'new-password'}">${authMode === 'login' ? '' : '<small>At least 12 characters.</small>'}</label><p class="form-error" role="alert">${esc(authError)}</p><button class="primary wide" type="submit">${authMode === 'login' ? 'Sign in' : authMode === 'join' ? 'Create account & join' : 'Create owner account'}</button></form><p class="help">${authMode === 'join' ? 'Already have an account? Sign in, then accept the invitation in Settings.' : 'Each household member uses their own account.'} Budget contents are encrypted on your device. Unlock new devices with your household passcode.</p></main>`;
   const form = document.querySelector('#auth-form');
   form.onsubmit = signIn;
   form.setAttribute('aria-label', root.querySelector('[role=tab][aria-selected=true]').textContent);
@@ -447,10 +448,10 @@ function emptyHousehold() {
    <div class="stack">${button('Unlock household', 'unlock', 'primary wide')}${button('Sign in again', 'reauth', 'quiet-button')}${button('Sign out', 'logout', 'quiet-button')}</div>${leftBehindMarkup()}</main>`;
     return;
   }
-  root.innerHTML = `<main class="auth-shell"><div class="topbar"><img src="./icon-192.png" class="brand-mark" alt=""><div class="brand"><strong>Welcome, ${esc(user.username)}</strong><p class="eyebrow">Your household starts here</p></div></div><h1>Make room for<br>the days ahead.</h1><p class="lead">Create a private household budget, or accept the invitation shared with you.</p>${isOffline() ? '<div class="warning-box" role="status">You are offline. Reconnect to open or create a household.</div>' : syncError ? `<div class="error-box">${esc(syncError)}</div>` : ''}<div class="panel stack">${button('Create household budget', 'create', 'primary wide')}${button('Accept invitation', 'join', 'secondary wide')}${button('Sign in again', 'reauth', 'quiet-button')} ${button('Sign out', 'logout', 'quiet-button')}</div>${leftBehindMarkup()}<p class="help">Creating a budget chooses a household passcode you can remember. Share it privately with members after inviting them; the recovery key stays the emergency backup.</p></main>`;
+  root.innerHTML = `<main class="auth-shell"><div class="topbar"><img src="./icon-192.png" class="brand-mark" alt=""><div class="brand"><strong>${esc(user.username)}</strong></div></div><h1>Start your household budget</h1><p class="lead">Create a private budget, or accept the invitation someone shared with you.</p>${isOffline() ? '<div class="warning-box" role="status">You are offline. Reconnect to open or create a household.</div>' : syncError ? `<div class="error-box">${esc(syncError)}</div>` : ''}<div class="panel stack">${button('Create household budget', 'create', 'primary wide')}${button('Accept invitation', 'join', 'secondary wide')}${button('Sign in again', 'reauth', 'quiet-button')} ${button('Sign out', 'logout', 'quiet-button')}</div>${leftBehindMarkup()}<p class="help">Creating a budget chooses a household passcode you can remember. Share it privately with members after inviting them; the recovery key stays the emergency backup.</p></main>`;
 }
 const navPaths = {
-  today: 'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0 M12 6v6l4 2',
+  today: 'M2 18c2.5 0 2.5-2.4 5-2.4s2.5 2.4 5 2.4 2.5-2.4 5-2.4 2.5 2.4 5 2.4 M12 4.5a3 3 0 1 0 0 6 3 3 0 1 0 0-6',
   calendar:
     'M7 3v4m10-4v4M3 10h18M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2M8 14h1m3 0h1m3 0h1m-9 3h1m3 0h1',
   activity: 'M3 6v5h5 M3 11a9 9 0 1 1 2 7 M12 7v5l3 2',
@@ -518,28 +519,29 @@ function render() {
 function entryMarkup(transaction, date) {
   const { amount, description, category, flag, disabled, id } = transaction;
   const detail = [
-    esc(category),
-    flag === ';' ? '<span class="paid">Paid</span>' : '',
-    flag === '#' ? 'Important' : '',
-    disabled ? 'Off' : ''
+    category && `<span>${esc(category)}</span>`,
+    flag === ';' && '<span class="tag paid">Paid</span>',
+    flag === '#' && '<span class="tag important">Important</span>',
+    disabled && '<span class="tag">Off</span>'
   ]
     .filter(Boolean)
-    .join(' · ');
-  return `<li><button class="entry${disabled ? ' off' : ''}" data-action="entry" data-id="${esc(id)}" data-date="${date}">
+    .join(' ');
+  return `<li><button class="entry${disabled ? ' off' : amount > 0 ? ' money-in' : ''}" data-action="entry" data-id="${esc(id)}" data-date="${date}">
    <span class="entry-main"><span class="entry-title">${esc(description)}</span>${detail ? `<span class="entry-sub">${detail}</span>` : ''}</span>
-   <span class="entry-amount ${amount >= 0 ? 'income' : ''}">${amount > 0 ? '+' : ''}${esc(money(amount))}</span>
+   <span class="entry-amount ${amount > 0 ? 'income' : ''}">${amount > 0 ? '+' : ''}${esc(money(amount))}</span>
  </button></li>`;
 }
 const addButton = () => button('Add entry', 'add', 'primary inline-add');
-function upcomingList(upcoming, now) {
+function upcomingList(upcoming, now, days) {
   const groups = new Map();
   for (const { date, t } of upcoming.slice(0, agendaLimit)) {
     if (!groups.has(date)) groups.set(date, []);
     groups.get(date).push(t);
   }
   return Array.from(groups, ([date, entries]) => {
-    const prefix = date === now ? 'Today · ' : date === offsetDate(now, 1) ? 'Tomorrow · ' : '';
-    return `<h3 class="agenda-date">${prefix}${esc(dateLabel(date, { weekday: 'short', month: 'short', day: 'numeric' }))}</h3>
+    const name = date === now ? 'Today' : date === offsetDate(now, 1) ? 'Tomorrow' : '',
+      left = days.find((d) => d.date === date)?.closingBalance;
+    return `<div class="agenda-head${date === now ? ' now' : ''}"><h3 class="agenda-date">${name ? `<strong>${name}</strong> ` : ''}${esc(dateLabel(date, { weekday: 'short', month: 'short', day: 'numeric' }))}</h3><span class="agenda-left${left < 0 ? ' trouble' : ''}">${esc(money(left))} left</span></div>
    <ul class="entry-list">${entries.map((t) => entryMarkup(t, date)).join('')}</ul>`;
   }).join('');
 }
@@ -559,26 +561,37 @@ function unpaidEntries(now) {
 function unpaidPanel(now) {
   const list = unpaidEntries(now);
   if (!list.length) return '';
-  return `<details class="unpaid" ${unpaidOpen ? 'open' : ''}><summary>Not marked paid · last 31 days <span class="badge">${list.length}</span></summary><ul class="entry-list">${list
+  return `<details class="unpaid" ${unpaidOpen ? 'open' : ''}><summary>Not marked paid in the last 31 days <span class="badge">${list.length}</span></summary><ul class="entry-list">${list
     .map(
       ({ t, date }) =>
         `<li class="unpaid-row"><button class="entry" data-action="entry" data-id="${esc(t.id)}" data-date="${date}"><span class="entry-main"><span class="entry-title">${esc(t.description)}</span><span class="entry-sub">${esc(dateLabel(date, { weekday: 'short', month: 'short', day: 'numeric' }))}</span></span><span class="entry-amount">${esc(money(t.amount))}</span></button>${button('Paid', 'paid', 'secondary', `data-id="${esc(t.id)}" data-date="${date}" aria-label="Mark ${esc(t.description)} on ${esc(dateLabel(date))} paid"`)}</li>`
     )
     .join('')}</ul></details>`;
 }
+// The days drawn on Today, for reading the balance under a finger. The water rises once, when the app opens; the
+// first sync often draws the page again meanwhile, so the new drawing carries on from where the old one was.
+const RISE = 1300;
+let tide = null,
+  tideShown;
+const sinceTide = () => performance.now() - (tideShown ??= performance.now());
 function todayView() {
   const now = today(),
     data = forecast(),
     current = data.days.find((d) => d.date === now),
     upcoming = upcomingEntries(data),
     low = data.lowPoint,
+    steady = data.days.every((d) => d.closingBalance === current?.closingBalance),
     lastSet = (state.value.working.adjustments?.opt || [])
       .filter((o) => !o.deleted && o.date <= now)
       .reduce((latest, o) => Math.max(latest, o.date), 0);
-  return `<div class="page-heading compact-heading"><div><h1>Today</h1><p>${esc(dateLabel(now, { weekday: 'long', month: 'long', day: 'numeric' }))}</p></div></div>
+  // A week behind and the month ahead, so the water shows where the balance came from as well as where it goes.
+  tide = { now, days: forecast(offsetDate(now, -7), offsetDate(now, 30)).days };
+  const rise = sinceTide() < RISE ? ' rise' : '';
+  return `<div class="page-heading compact-heading"><h1>Today</h1><p>${esc(dateLabel(now, { weekday: 'long', month: 'long', day: 'numeric' }))}</p></div>
  <div class="dashboard-grid"><section class="overview" aria-label="Forecast overview">
-  <div class="balance-card"><h2>Projected closing balance</h2><div class="balance-amount">${esc(money(current?.closingBalance))}</div>
-  ${low ? `<button class="balance-bottom" data-action="forecast-day" data-date="${low.date}"><span>31-day low · ${esc(dateLabel(low.date))}</span><strong class="${low.balance < 0 ? 'low' : ''}">${esc(money(low.balance))} <span aria-hidden="true">›</span></strong></button>` : ''}</div>
+  <div class="tide-card"><h2 id="tide-label">Closing balance today</h2><div class="balance-amount" id="tide-amount">${esc(money(current?.closingBalance))}</div>
+  <div class="tide-box${rise}" id="tide">${tidePanel(tide.days, now, low?.date)}</div>
+  ${low ? `<button class="tide-low" data-action="forecast-day" data-date="${low.date}"><span>${steady ? 'No change in the next 31 days' : low.date === now ? 'Today is the lowest of the next 31 days' : `Lowest in the next 31 days, ${esc(dateLabel(low.date))}`}</span><strong class="${low.balance < 0 ? 'trouble' : ''}">${esc(money(low.balance))} <span aria-hidden="true">›</span></strong></button>` : ''}</div>
   ${
    lastSet
      ? button(
@@ -588,13 +601,13 @@ function todayView() {
        )
      : button('Set today’s balance', 'balance-today', 'secondary wide starting-balance')
  }
-  <div class="metrics"><div class="metric"><span>Income · next 31 days</span><strong class="income">${esc(money(data.totals.moneyIn))}</strong></div>
-  <div class="metric"><span>Expenses · next 31 days</span><strong>${esc(money(data.totals.moneyOut))}</strong></div></div></section>
+  <div class="metrics"><div class="metric"><span>Money in, next 31 days</span><strong class="income">${esc(money(data.totals.moneyIn))}</strong></div>
+  <div class="metric"><span>Money out, next 31 days</span><strong>${esc(money(data.totals.moneyOut))}</strong></div></div></section>
  <section><div class="section-heading"><h2>Coming up</h2>${addButton()}</div>
  ${unpaidPanel(now)}
- ${upcoming.length ? upcomingList(upcoming, now) : '<div class="empty">No entries planned in the next 31 days.</div>'}
+ ${upcoming.length ? upcomingList(upcoming, now, data.days) : '<div class="empty">No entries planned in the next 31 days.</div>'}
  ${upcoming.length > agendaLimit ? button(`Show more (${upcoming.length - agendaLimit} remaining)`, 'more-entries', 'secondary wide') : ''}
- ${button('See calendar →', 'calendar', 'quiet-button')}</section></div>
+ ${button('Open the calendar', 'calendar', 'quiet-button')}</section></div>
  <p class="help">Forecasts use your budget entries and household time zone (${esc(state.value.working.timeZone)}). Check your bank for your actual balance.</p>`;
 }
 function calendarView() {
@@ -610,19 +623,20 @@ function calendarView() {
   const cells = data.days
     .map((d) => {
       const active = d.transactions.some((t) => !t.disabled),
+        paid = d.transactions.some((t) => !t.disabled && t.amount > 0),
         label = dateLabel(d.date, { weekday: 'long', month: 'long', day: 'numeric' });
       return `<button class="day ${d.date === selected ? 'selected' : ''} ${d.date === now ? 'today' : ''} ${d.closingBalance < 0 ? 'negative' : ''}" data-action="day" data-date="${d.date}" tabindex="${d.date === selected ? 0 : -1}" ${d.date === now ? 'aria-current="date"' : ''} aria-pressed="${d.date === selected}" aria-label="${d.date % 100} ${esc(money(d.closingBalance))} closing balance${d.closingBalance < 0 ? ', below zero' : ''}, ${esc(label)}${active ? ', entries planned' : ''}${d.adjusted ? ', balance set' : ''}">
-   <span>${d.date % 100}</span> <small>${esc(money(d.closingBalance))}</small>
-   <span class="day-marks" aria-hidden="true">${active ? '<i class="dot"></i>' : ''}${d.adjusted ? '<i class="balance-mark"></i>' : ''}</span></button>`;
+   <span class="day-number">${d.date % 100}</span> <small>${esc(money(d.closingBalance))}</small>
+   <span class="day-marks" aria-hidden="true">${active ? `<i class="dot${paid ? ' money-in' : ''}"></i>` : ''}${d.adjusted ? '<i class="balance-mark"></i>' : ''}</span></button>`;
     })
     .join('');
   return `<div class="calendar-heading"><h1 class="calendar-title">Calendar</h1>${button('Jump to today', 'calendar-now', 'quiet-button')}</div><div class="calendar-toolbar">
   <input id="month-picker" type="month" min="1000-01" max="9999-12" value="${dateInput(first).slice(0, 7)}" aria-label="Choose month">
   <div class="month-actions">${button('‹', 'month-step', 'secondary', `aria-label="Previous month" data-date="${offsetDate(first, -1)}" ${first <= 10000101 ? 'disabled' : ''}`)}
   ${button('›', 'month-step', 'secondary', `aria-label="Next month" data-date="${offsetDate(last, 1)}" ${last >= 99991231 ? 'disabled' : ''}`)}</div></div>
- <div class="month-grid" role="group" aria-label="Calendar days. Use arrow keys to move by day or week.">${['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((n) => `<span class="weekday">${n}</span>`).join('')}${'<span></span>'.repeat(start.getUTCDay())}${cells}</div>
+ <div class="month-grid" role="group" aria-label="Calendar days. Use arrow keys to move by day or week.">${['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((n) => `<span class="weekday">${n}</span>`).join('')}${tideWeeks(data.days, start.getUTCDay())}${'<span></span>'.repeat(start.getUTCDay())}${cells}</div>
  <section aria-labelledby="selected-day"><div class="selected-summary"><div><h2 id="selected-day" tabindex="-1">${esc(dateLabel(selected, { weekday: 'long', month: 'short', day: 'numeric' }))}</h2>
- <span>Projected closing balance</span><strong class="${day?.closingBalance < 0 ? 'expense' : ''}">${esc(money(day?.closingBalance))}</strong></div>
+ <span>Closing balance</span><strong class="${day?.closingBalance < 0 ? 'trouble' : ''}">${esc(money(day?.closingBalance))}</strong></div>
  ${button(day?.adjusted ? 'Change balance' : 'Set balance', 'balance', 'quiet-button')}</div>
  ${day?.adjusted ? `<p class="balance-set">◆ Balance set to ${esc(money(day.closingBalance))}. Later days build from this figure.</p>` : ''}
  ${day?.note ? `<p class="help">${esc(day.note)}</p>` : ''}
@@ -634,11 +648,11 @@ const undoName = (record) => {
   const c = record.changes[0];
   return c.kind === 'payment'
     ? (c.before || c.after).description
-    : `${c.kind === 'balance' ? 'Balance' : 'Day note'} · ${dateLabel(c.ref)}`;
+    : `${c.kind === 'balance' ? 'Balance' : 'Day note'}, ${dateLabel(c.ref)}`;
 };
 function undoRow(record) {
   const status = undoStatus(state.value, record.id);
-  return `<div class="activity-row"><div class="row"><strong>${esc(record.summary)}</strong>${status === 'ready' ? button('Undo', 'undo', 'quiet-button', `data-id="${esc(record.id)}"`) : ''}</div><small>${esc(undoName(record))} · ${esc(new Date(record.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</small>${status === 'ready' ? '' : `<small>${esc(status === 'undone' ? 'Undone' : undoMessages[status])}</small>`}</div>`;
+  return `<div class="activity-row"><div class="row"><strong>${esc(record.summary)}</strong>${status === 'ready' ? button('Undo', 'undo', 'quiet-button', `data-id="${esc(record.id)}"`) : ''}</div><small>${esc(undoName(record))}, ${esc(new Date(record.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</small>${status === 'ready' ? '' : `<small>${esc(status === 'undone' ? 'Undone' : undoMessages[status])}</small>`}</div>`;
 }
 function undoPanel() {
   const list = state.value.undo;
@@ -647,10 +661,10 @@ function undoPanel() {
     : '';
 }
 function activityView() {
-  return `<div class="page-heading"><div><p class="eyebrow">A shared picture</p><h1>Household activity.</h1><p>Changes acknowledged by your private service.</p></div>${button('Refresh', 'refresh-activity', 'quiet-button')}</div>${undoPanel()}<div class="panel">${history.length ? history.map((h) => `<div class="activity-row"><div class="row"><strong>${esc(h.summary || 'Budget created')}</strong><span class="badge">v${esc(h.revision)}</span></div><small>${esc(h.author?.username || 'Household member')} · ${esc(new Date(h.createdAt).toLocaleString())}</small>${button('Review this snapshot', 'history-review', 'quiet-button', `data-revision="${esc(h.revision)}"`)}</div>`).join('') : '<p>No activity loaded yet. Reconnect and refresh to see shared changes.</p>'}</div>${state.value.pending.length ? `<div class="panel"><h2>Only on this device</h2><p>${state.value.pending.length} pending change(s). They are saved locally and will appear in shared activity after the service acknowledges them.</p>${syncError ? `<p>${esc(syncError)}</p>` : ''}${state.value.conflict ? '' : button('Discard unsent changes…', 'abandon', 'quiet-button danger')}</div>` : ''}`;
+  return `<div class="page-heading"><div><h1>Activity</h1><p>Every change this household has shared.</p></div>${button('Refresh', 'refresh-activity', 'quiet-button')}</div>${undoPanel()}<div class="panel">${history.length ? history.map((h) => `<div class="activity-row"><div class="row"><strong>${esc(h.summary || 'Budget created')}</strong><span class="badge">v${esc(h.revision)}</span></div><small>${esc(h.author?.username || 'Household member')}, ${esc(new Date(h.createdAt).toLocaleString())}</small>${button('Review this snapshot', 'history-review', 'quiet-button', `data-revision="${esc(h.revision)}"`)}</div>`).join('') : '<p>No activity loaded yet. Reconnect and refresh to see shared changes.</p>'}</div>${state.value.pending.length ? `<div class="panel"><h2>Only on this device</h2><p>${state.value.pending.length} pending change(s). They are saved locally and will appear in shared activity after the service acknowledges them.</p>${syncError ? `<p>${esc(syncError)}</p>` : ''}${state.value.conflict ? '' : button('Discard unsent changes…', 'abandon', 'quiet-button danger')}</div>` : ''}`;
 }
 function settingsView() {
-  return `<div class="page-heading"><div><p class="eyebrow">Make it yours</p><h1>Your household.</h1><p>Private by design. Shared by invitation.</p></div></div><div class="panel"><h2>Account & connection</h2><p>Signed in as <strong>${esc(user.username)}</strong><br>${esc(location.origin)}<br>Role: ${esc(budget.role || 'member')}</p>${button('Sync now', 'sync', 'secondary')} ${button('Sign in again', 'reauth', 'quiet-button')} ${button('Change password', 'password', 'quiet-button')} ${button('Sign out', 'logout', 'quiet-button')}<p class="help">Pending changes remain on this device. Signing out does not clear your locally saved budget.</p>${budgets.length > 1 ? `<label>Open household<select id="budget-picker">${budgets.map((b) => `<option value="${esc(b.id)}" ${b.id === budget.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>` : ''}</div><div class="panel"><div class="row"><h2>Members</h2>${button('Refresh', 'refresh-members', 'quiet-button')}</div>${members.map((m) => `<div class="member"><span class="avatar member-avatar" aria-hidden="true">${esc(m.username.slice(0, 1).toUpperCase())}</span><div><strong>${esc(m.username)}</strong><small>${esc(m.role)}</small></div>${budget.role === 'owner' && m.role !== 'owner' ? button('Revoke', 'revoke', 'quiet-button danger', `data-id="${esc(m.id)}"`) : ''}</div>`).join('') || '<p class="help">Connect to see who shares this household.</p>'}${invites.length ? `<h3>Waiting invitations</h3>${invites.map((i) => `<div class="member"><div><strong>${esc(i.recipient)}</strong><small>Expires ${esc(new Date(i.expiresAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}</small></div>${button('Cancel', 'cancel-invite', 'quiet-button danger', `data-id="${esc(i.id)}" aria-label="Cancel the invitation for ${esc(i.recipient)}"`)}</div>`).join('')}` : ''}${budget.role === 'owner' ? button('Invite a household member', 'invite', 'secondary wide') : ''}${button('Accept an invitation', 'join', 'quiet-button')}</div>${leftBehindMarkup()}<div class="panel"><h2>Passcode, recovery & backups</h2><p>Members unlock this household on a new device with its passcode. Your account password cannot decrypt a budget; the recovery key is the emergency backup if the passcode is lost.</p><div class="stack">${passcodeSet === null ? '<p class="help">Connect to see or change the household passcode.</p>' : ''}${budget.role === 'owner' && passcodeSet !== null ? button(passcodeSet ? 'Change household passcode' : 'Set household passcode', 'passcode', 'secondary wide') : ''}${budget.role === 'owner' && passcodeSet ? button('Remove household passcode', 'passcode-remove', 'quiet-button danger') : ''}${passcodeSet ? button('Show recovery key', 'show-key', 'quiet-button') : ''}${button('Export encrypted backup', 'backup', 'secondary wide')}${button('Restore encrypted backup', 'restore', 'secondary wide')}${button('Export budget file (.bgt)', 'export-bgt', 'secondary wide')}${button('Create another household', 'create', 'quiet-button')}</div><p class="help">A backup includes one current local snapshot with pending edits reflected in it. The replay queue and server history are retained separately. Choose a password to protect a .bgt file. Keep the password with your recovery information.</p></div><div class="panel"><h2>On your home screen</h2><p>In Android Chrome, open the browser menu and choose “Add to Home screen” or “Install app”. Open this app once online to cache its calculation engine. ${installPrompt ? 'An install action is ready below.' : ''}</p>${installPrompt ? button('Install Budget Calendar', 'install', 'secondary wide') : ''}<p class="help">Browser storage can be cleared or evicted. A local save is not a shared backup; “Synced” means the service acknowledged your changes.</p></div>`;
+  return `<div class="page-heading"><div><h1>Settings</h1><p>Your account, the people in ${esc(state.value.working.name)} and your backups.</p></div></div><div class="panel"><h2>Account & connection</h2><p>Signed in as <strong>${esc(user.username)}</strong><br>${esc(location.origin)}<br>Role: ${esc(budget.role || 'member')}</p>${button('Sync now', 'sync', 'secondary')} ${button('Sign in again', 'reauth', 'quiet-button')} ${button('Change password', 'password', 'quiet-button')} ${button('Sign out', 'logout', 'quiet-button')}<p class="help">Pending changes remain on this device. Signing out does not clear your locally saved budget.</p>${budgets.length > 1 ? `<label>Open household<select id="budget-picker">${budgets.map((b) => `<option value="${esc(b.id)}" ${b.id === budget.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>` : ''}</div><div class="panel"><div class="row"><h2>Members</h2>${button('Refresh', 'refresh-members', 'quiet-button')}</div>${members.map((m) => `<div class="member"><span class="avatar member-avatar" aria-hidden="true">${esc(m.username.slice(0, 1).toUpperCase())}</span><div><strong>${esc(m.username)}</strong><small>${esc(m.role)}</small></div>${budget.role === 'owner' && m.role !== 'owner' ? button('Revoke', 'revoke', 'quiet-button danger', `data-id="${esc(m.id)}"`) : ''}</div>`).join('') || '<p class="help">Connect to see who shares this household.</p>'}${invites.length ? `<h3>Waiting invitations</h3>${invites.map((i) => `<div class="member"><div><strong>${esc(i.recipient)}</strong><small>Expires ${esc(new Date(i.expiresAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}</small></div>${button('Cancel', 'cancel-invite', 'quiet-button danger', `data-id="${esc(i.id)}" aria-label="Cancel the invitation for ${esc(i.recipient)}"`)}</div>`).join('')}` : ''}${budget.role === 'owner' ? button('Invite a household member', 'invite', 'secondary wide') : ''}${button('Accept an invitation', 'join', 'quiet-button')}</div>${leftBehindMarkup()}<div class="panel"><h2>Passcode, recovery & backups</h2><p>Members unlock this household on a new device with its passcode. Your account password cannot decrypt a budget; the recovery key is the emergency backup if the passcode is lost.</p><div class="stack">${passcodeSet === null ? '<p class="help">Connect to see or change the household passcode.</p>' : ''}${budget.role === 'owner' && passcodeSet !== null ? button(passcodeSet ? 'Change household passcode' : 'Set household passcode', 'passcode', 'secondary wide') : ''}${budget.role === 'owner' && passcodeSet ? button('Remove household passcode', 'passcode-remove', 'quiet-button danger') : ''}${passcodeSet ? button('Show recovery key', 'show-key', 'quiet-button') : ''}${button('Export encrypted backup', 'backup', 'secondary wide')}${button('Restore encrypted backup', 'restore', 'secondary wide')}${button('Export budget file (.bgt)', 'export-bgt', 'secondary wide')}${button('Create another household', 'create', 'quiet-button')}</div><p class="help">A backup includes one current local snapshot with pending edits reflected in it. The replay queue and server history are retained separately. Choose a password to protect a .bgt file. Keep the password with your recovery information.</p></div><div class="panel"><h2>On your home screen</h2><p>In Android Chrome, open the browser menu and choose “Add to Home screen” or “Install app”. Open this app once online to cache its calculation engine. ${installPrompt ? 'An install action is ready below.' : ''}</p>${installPrompt ? button('Install Budget Calendar', 'install', 'secondary wide') : ''}<p class="help">Browser storage can be cleared or evicted. A local save is not a shared backup; “Synced” means the service acknowledged your changes.</p></div>`;
 }
 function conflictView() {
   return `<section class="warning-box" role="alert"><h2>Two versions need your review.</h2><p>${state.value.conflict.rewound ? 'The service went back to an earlier version, as after restoring a backup. This phone still has the newer one.' : 'Your edits are safe on this device. Another device saved a newer revision.'} Review both before choosing what to keep.</p>${button('Review versions', 'review-conflict', 'secondary')}</section>`;
@@ -660,6 +674,34 @@ function chooseDay(date, scroll = false) {
   selectedDate = date;
   render();
   document.querySelector('.day.selected')?.focus({ preventScroll: !scroll });
+}
+// A finger drawn along the water reads the balance of each day; lifting it returns to today.
+function bindTide() {
+  const box = document.querySelector('#tide'),
+    lamp = box?.querySelector('.lamp');
+  if (!lamp) return;
+  if (box.classList.contains('rise')) box.style.setProperty('--since', `${-sinceTide()}ms`);
+  const { days, now } = tide,
+    level = levelOf(days.map((d) => d.closingBalance)),
+    show = (day) => {
+      const name = dateLabel(day.date, { weekday: 'short', month: 'short', day: 'numeric' });
+      document.querySelector('#tide-label').textContent =
+        day.date === now ? 'Closing balance today' : `Closing balance ${name}`;
+      document.querySelector('#tide-amount').textContent = money(day.closingBalance);
+      lamp.setAttribute('cx', `${((days.indexOf(day) + 0.5) / days.length) * 100}%`);
+      lamp.setAttribute('cy', `${level(day.closingBalance)}%`);
+    },
+    read = (event) => {
+      const { left, width } = box.getBoundingClientRect(),
+        index = Math.floor(((event.clientX - left) / width) * days.length);
+      show(days[Math.min(days.length - 1, Math.max(0, index))]);
+    },
+    rest = () => show(days.find((d) => d.date === now));
+  box.addEventListener('pointerdown', read);
+  box.addEventListener('pointermove', (event) => {
+    if (event.pointerType === 'mouse' || event.buttons) read(event);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'pointerleave']) box.addEventListener(type, rest);
 }
 function bindPage() {
   document.querySelector('#month-picker')?.addEventListener('change', (event) => {
@@ -698,6 +740,7 @@ function bindPage() {
       })
       .catch(fail);
   });
+  bindTide();
   document.querySelector('.unpaid')?.addEventListener('toggle', (event) => {
     unpaidOpen = event.target.open;
   });
@@ -1268,7 +1311,7 @@ function paymentForm(record, transaction, date, { single, count }) {
       ...new Set(state.value.working.payments.map((r) => r.payment.category).filter(Boolean))
     ].sort((a, b) => a.localeCompare(b));
   return `<form id="payment-form" data-draft data-start="${dateInput(p.start_date || date)}">
- ${record ? `<p class="edit-context"><strong>${esc(p.description)}</strong> · ${esc(dateLabel(date, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }))}</p>` : ''}${record && !single ? `<label>Apply changes to<select name="scope"><option value="one">This date only</option><option value="future">This date and later</option><option value="all">Whole series</option></select><small data-scope-hint></small></label>` : ''}
+ ${record ? `<p class="edit-context"><strong>${esc(p.description)}</strong>, ${esc(dateLabel(date, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }))}</p>` : ''}${record && !single ? `<label>Apply changes to<select name="scope"><option value="one">This date only</option><option value="future">This date and later</option><option value="all">Whole series</option></select><small data-scope-hint></small></label>` : ''}
  <div class="split"><label>Entry type<select name="kind"><option value="expense" ${amount <= 0 ? 'selected' : ''}>Expense</option><option value="income" ${amount > 0 ? 'selected' : ''}>Income</option></select></label><label>Amount<input name="amount" inputmode="decimal" type="text" maxlength="32" autocomplete="off" required value="${record ? esc(moneyInput(Math.abs(amount))) : ''}" placeholder="0.00"></label></div>
  ${record ? `<div data-occurrence-fields><label>Paid status<select name="flag"><option value="^" ${transaction?.flag !== ';' && transaction?.flag !== '#' ? 'selected' : ''}>Not marked paid</option><option value=";" ${transaction?.flag === ';' ? 'selected' : ''}>Paid</option><option value="#" ${transaction?.flag === '#' ? 'selected' : ''}>Important</option></select></label></div>` : ''}
  <div data-series-fields><label>Description<input name="description" required maxlength="500" value="${esc(p.description || '')}" placeholder="Groceries, payday, rent…"></label><div class="split"><label>Date<input name="date" type="date" min="1000-01-01" max="9999-12-31" required value="${dateInput(date)}"></label><label>Category<input name="category" list="categories" maxlength="200" autocomplete="off" value="${esc(p.category || '')}" placeholder="Optional"></label></div><datalist id="categories">${categories.map((c) => `<option value="${esc(c)}"></option>`).join('')}</datalist></div>
@@ -1649,20 +1692,20 @@ function reviewItem(change) {
         if (keys.some((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]))) fields.push(title);
     } else if (value.start_date)
       fields.push(dateLabel(value.start_date, { month: 'short', day: 'numeric', year: 'numeric' }));
-    detail = fields.join(' · ');
+    detail = fields.join(', ');
   } else if (kind === 'balance' || kind === 'note') {
-    label = (kind === 'balance' ? 'Balance' : 'Day note') + ' · ' + date;
+    label = (kind === 'balance' ? 'Balance' : 'Day note') + ', ' + date;
     const describe = (group) =>
       group &&
       compactText(group.map((item) => (kind === 'balance' ? money(item.amount) : item.note)).join(', '));
     detail = pair(describe(before), describe(after));
   } else if (kind === 'flag' || kind === 'hilighting') {
-    label = (kind === 'flag' ? 'Status' : 'Colour') + ' · ' + date;
+    label = (kind === 'flag' ? 'Status' : 'Colour') + ', ' + date;
   } else {
     label = { notes: 'Budget notes', name: 'Household name', timeZone: 'Time zone' }[kind];
     detail = pair(compactText(before) || 'Empty', compactText(after) || 'Empty');
   }
-  return `<li><strong>${action} · ${esc(label)}</strong>${detail ? `<span>${esc(detail)}</span>` : ''}${change.overlap ? '<b>Changed on both devices</b>' : ''}</li>`;
+  return `<li><strong>${action}: ${esc(label)}</strong>${detail ? `<span>${esc(detail)}</span>` : ''}${change.overlap ? '<b>Changed on both devices</b>' : ''}</li>`;
 }
 
 // Render a short comparison first, even for a large household. Build the
@@ -1727,12 +1770,12 @@ function restoreDialog() {
           : 'Unknown date';
       modal(
         'Restore this snapshot?',
-        `<p class="lead">Backup · ${esc(timestamp)}. Restoring creates a new household revision.</p><section id="restore-changes"></section><p class="warning-box">Other devices may have more recent changes. Check activity before restoring.</p><form>${footer('Restore as a new revision')}</form>`,
+        `<p class="lead">Backup from ${esc(timestamp)}. Restoring creates a new household revision.</p><section id="restore-changes"></section><p class="warning-box">Other devices may have more recent changes. Check activity before restoring.</p><form>${footer('Restore as a new revision')}</form>`,
         async () => {
           if (!context.current()) return;
           if (!(await queueReplacement(snapshot, 'Snapshot restored from encrypted backup'))) return;
           sheet.close();
-          notify('Restore saved locally · pending acknowledgement');
+          notify('Restore saved locally, pending acknowledgement');
           void synchronize();
         }
       );
@@ -1779,8 +1822,8 @@ async function reviewHistory(revision) {
   const snapshot = await readRemote(saved, context.key, context.id);
   if (!context.current() || page !== 'activity' || sheet.open) return;
   modal(
-    `Snapshot · revision ${revision}`,
-    `<p class="lead">${esc(saved.author?.username)} · ${esc(new Date(saved.updatedAt).toLocaleString())}<br>${esc(snapshot.payments.length)} entries.</p><section id="history-changes"></section><p class="help">Restoring creates a new revision. Current changes are checked again before sending.</p><form>${footer('Restore this revision')}</form>`,
+    `Snapshot, revision ${revision}`,
+    `<p class="lead">${esc(saved.author?.username)}, ${esc(new Date(saved.updatedAt).toLocaleString())}<br>${esc(snapshot.payments.length)} entries.</p><section id="history-changes"></section><p class="help">Restoring creates a new revision. Current changes are checked again before sending.</p><form>${footer('Restore this revision')}</form>`,
     async () => {
       if (!context.current()) return;
       if (!(await queueReplacement(snapshot, 'Historical snapshot restored'))) return;
@@ -1839,7 +1882,7 @@ async function reapplyConflict(skip = false) {
         ? `${failed.length === 1 ? 'One edit was' : `${failed.length} edits were`} left out. Your other edits are saved locally.`
         : skipped.length
           ? 'An undo was left out because that entry had changed. Your other edits are saved locally.'
-          : 'Reviewed edits saved locally · pending sync'
+          : 'Reviewed edits saved locally, pending sync'
     );
     void synchronize();
   } catch (error) {
@@ -1850,7 +1893,7 @@ async function reapplyConflict(skip = false) {
         sheet.querySelector('.not-applied')?.remove();
         message.insertAdjacentHTML(
           'beforebegin',
-          `<section class="warning-box not-applied" role="alert" tabindex="-1"><strong>${count === 1 ? 'One of your edits no longer applies' : `${count} of your edits no longer apply`}</strong><ul>${error.failed.map((f) => `<li>${esc([f.name, f.summary].filter(Boolean).join(' · '))}: ${esc(f.reason)}</li>`).join('')}</ul>${button(context.state.value.pending.flatMap((p) => p.commands).length > count ? 'Leave out and reapply the others' : 'Leave out', 'reapply-rest', 'secondary wide')}</section>`
+          `<section class="warning-box not-applied" role="alert" tabindex="-1"><strong>${count === 1 ? 'One of your edits no longer applies' : `${count} of your edits no longer apply`}</strong><ul>${error.failed.map((f) => `<li>${esc([f.name, f.summary].filter(Boolean).join(', '))}: ${esc(f.reason)}</li>`).join('')}</ul>${button(context.state.value.pending.flatMap((p) => p.commands).length > count ? 'Leave out and reapply the others' : 'Leave out', 'reapply-rest', 'secondary wide')}</section>`
         );
         sheet.querySelector('.not-applied').scrollIntoView({ block: 'nearest' });
         return;

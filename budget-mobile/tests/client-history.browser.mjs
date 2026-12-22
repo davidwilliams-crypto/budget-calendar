@@ -36,7 +36,7 @@ try{
  assert.equal(await page.locator('dialog[open]').count(),0,'an unreadable snapshot cannot be offered for restore');
  assert.equal(await page.locator('#injected-by-history').count(),0,'decrypted snapshot fields must never become markup');
  await page.locator('[data-action="history-review"][data-revision="1"]').click();
- await page.getByRole('heading',{name:'Snapshot · revision 1'}).waitFor();
+ await page.getByRole('heading',{name:'Snapshot, revision 1'}).waitFor();
  assert.match(await page.locator('#sheet .lead').innerText(),/0 entries\./);
  assert.deepEqual(errors,[]);console.log('PASS: a malformed retained snapshot is refused as text; a valid one opens for review.');
 }finally{await browser?.close();await service.close()}

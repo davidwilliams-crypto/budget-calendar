@@ -216,7 +216,7 @@ try {
   await pb.getByRole('button', { name: 'Restore encrypted backup', exact: true }).click();
   await pb.locator('input[name=backup]').setInputFiles(resolve(directory, 'encrypted-backup.json'));
   await pb.getByRole('button', { name: 'Review backup', exact: true }).click();
-  await pb.locator('#restore-changes li', { hasText: 'Remove · Temporary after backup' }).waitFor();
+  await pb.locator('#restore-changes li', { hasText: 'Remove: Temporary after backup' }).waitFor();
   await pb.screenshot({ path: resolve(directory, 'restore-review.png') });
   await pb.getByRole('button', { name: 'Restore as a new revision', exact: true }).click();
   await pb.waitForFunction(() => !document.querySelector('#sheet').open);

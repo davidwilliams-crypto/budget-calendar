@@ -43,7 +43,7 @@ fn field(ui: &mut egui::Ui, label: &str, text: &mut String) -> egui::Response {
     let id = ui.label(label).id;
     let response = ui
         .add(
-            TextEdit::singleline(text)
+            theme::input(TextEdit::singleline(text))
                 .password(true)
                 .desired_width(ui.available_width()),
         )
@@ -61,11 +61,11 @@ impl App {
         let mut save = false;
         let t = &self.t;
         let bounds = ctx.content_rect().shrink(12.0);
-        let size = bounds.size().min(Vec2::new(464.0, 444.0));
+        let size = bounds.size().min(Vec2::new(464.0, 372.0));
         let frame = t.card();
         let inner = (size - frame.total_margin().sum()).max(Vec2::splat(1.0));
         let id = egui::Id::new("save-encrypted");
-        egui::Modal::new(id).area(egui::Modal::default_area(id).default_size(size).constrain_to(bounds))
+        egui::Modal::new(id).area(egui::Modal::default_area(id).default_size(size))
             .frame(frame).show(ctx, |ui| {
                 ui.set_width(inner.x);
                 ui.set_height(inner.y);
@@ -93,10 +93,10 @@ impl App {
                     });
                 let valid = password_problem(&form.first, &form.confirmation).is_none();
                 ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    cancel = theme::secondary_button(ui, "Cancel", t).clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let choose = ui.add_enabled_ui(valid, |ui| theme::primary_button(ui, "Choose new file…", t)).inner;
                     save = valid && (choose.clicked() || entered);
+                    cancel = theme::secondary_button(ui, "Cancel", t).clicked();
                 });
             });
         if cancel || editor::dialog_escape(ctx) {

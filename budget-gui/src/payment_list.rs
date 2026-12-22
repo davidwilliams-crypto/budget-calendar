@@ -161,25 +161,20 @@ impl PaymentList {
         if self.selected.is_some_and(|id| db.get_by_id(id).is_none()) {
             self.selected = None;
         }
-        let count = self.visible(db, revision, today).len();
-        heading(ui, db, t, count);
-        egui::Frame::new()
-            .fill(t.surface)
-            .stroke(Stroke::new(1.0_f32, t.border))
-            .corner_radius(theme::RADIUS)
-            .inner_margin(12.0)
-            .show(ui, |ui| {
-                self.search_row(ui, t, revision.0);
-                ui.add_space(4.0);
-                self.filter_row(ui, t);
-            });
-        ui.add_space(12.0);
+        // One row on the page itself: search, status, order. It lines up with the text of the table below.
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| self.controls(ui, t, revision.0));
+        ui.add_space(8.0);
         // The search, filter or order may have changed above.
         let rows = self.visible(db, revision, today);
         if rows.is_empty() {
             return self.empty_state(ui, db, t).then_some(Action::Add(today));
         }
         self.table(ui, db, t, today, &rows)
+    }
+
+    /// How many payments the page shows, for its heading.
+    pub fn count(&mut self, db: &BudgetDb, revision: (u64, i32), today: i32) -> usize {
+        self.visible(db, revision, today).len()
     }
 
     /// The visible payments' indices, filtered and sorted only when their inputs changed.
@@ -200,85 +195,32 @@ impl PaymentList {
         self.status = StatusFilter::All;
     }
 
-    fn search_row(&mut self, ui: &mut Ui, t: &Tokens, generation: u64) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(ph::MAGNIFYING_GLASS).color(t.text_muted));
-            let search = ui.add_sized(
-                [ui.available_width() - 85.0, 34.0],
-                egui::TextEdit::singleline(&mut self.search)
-                    .id_source(("payment_library_search", generation))
-                    .hint_text("Search description or category")
-                    .margin(Vec2::new(10.0, 7.0)),
-            );
-            crate::accessible_name(ui.ctx(), &search, "Search payments");
-            crate::note_text_focus(ui.ctx(), &search);
-            if !self.search.is_empty() && (search.has_focus() || search.lost_focus())
-                && !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.search.clear();
-                self.focus_search = true;
-            }
-            if self.focus_search {
-                search.request_focus();
-                self.focus_search = false;
-            }
-            ui.add_enabled_ui(!self.search.is_empty(), |ui| {
-                if theme::secondary_button(ui, "Clear", t).clicked() {
-                    self.search.clear();
+    /// The search, the status choices, the sort order and Reset filters.
+    fn controls(&mut self, ui: &mut Ui, t: &Tokens, generation: u64) {
+        ui.horizontal_wrapped(|ui| {
+            let width = (ui.available_width() - 620.0).clamp(200.0, 360.0);
+            let edge = if self.search.trim().is_empty() { t.border } else { t.accent };
+            crate::search_box(ui, t, width, edge, &mut self.search, ("payment_library_search", generation), "Search payments", &mut self.focus_search, true)
+                .0.on_hover_text("Search descriptions and categories. Esc clears the search.");
+            ui.add_space(8.0);
+            theme::segment_track(t, t.bg).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (filter, label, hint) in [
+                    (StatusFilter::All, "All", "Every payment, past and present."),
+                    (StatusFilter::Active, "Active", "Payments that still have transactions to come."),
+                    (StatusFilter::Ended, "Ended", "Payments whose last date has passed."),
+                    (StatusFilter::Disabled, "Disabled", "Payments switched off in the calendar."),
+                ] {
+                    let response = theme::segment(ui, t, t.bg, Vec2::new(70.0, 28.0), label, label, self.status == filter, true);
+                    if response.clicked() { self.status = filter; }
+                    response.on_hover_text(hint);
                 }
             });
-        });
-    }
-
-    /// Status chips, the sort order and Reset filters.
-    fn filter_row(&mut self, ui: &mut Ui, t: &Tokens) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            for (filter, label) in [
-                (StatusFilter::All, "All"),
-                (StatusFilter::Active, "Active"),
-                (StatusFilter::Ended, "Ended"),
-                (StatusFilter::Disabled, "Disabled"),
-            ] {
-                let selected = self.status == filter;
-                let response = ui.add(
-                    egui::Button::new(RichText::new(label).color(if selected {
-                        t.accent
-                    } else {
-                        t.text_muted
-                    }))
-                    .fill(if selected {
-                        // 9%: the accent label is 4.5:1 on it (10% is 4.49:1 in the light theme).
-                        tint(t.surface, t.accent, 0.09)
-                    } else {
-                        t.surface
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if selected {
-                            tint(t.border, t.accent, 0.65)
-                        } else {
-                            t.border
-                        },
-                    ))
-                    .min_size(Vec2::new(58.0, 34.0)),
-                );
-                crate::theme::focus_ring(ui, &response, t);
-                if response.clicked() {
-                    self.status = filter;
-                }
-                if filter == StatusFilter::Active {
-                    response.on_hover_text(
-                        "Payments that still have transactions to come.",
-                    );
-                } else if filter == StatusFilter::Ended {
-                    response.on_hover_text("Payments whose last date has passed.");
-                }
-            }
-            ui.add_space(14.0);
+            ui.add_space(8.0);
             ui.label(RichText::new("Sort by").color(t.text_muted));
             let sort = egui::ComboBox::from_id_salt("payment_library_sort")
                 .selected_text(self.sort.label())
-                .width(186.0)
+                .width(168.0)
                 .show_ui(ui, |ui| {
                     for sort in [
                         SortOrder::Name,
@@ -323,13 +265,12 @@ impl PaymentList {
                         } else {
                             "No matching payments"
                         })
-                        .size(18.0)
-                        .strong(),
+                        .font(theme::wide(18.0)),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(if db.payments.is_empty() {
-                            "Choose New payment above to add your first income or expense."
+                            "Add your first income or bill to see it on the calendar."
                         } else {
                             "Try a different description, category, or status."
                         })
@@ -495,32 +436,13 @@ impl PaymentList {
     }
 }
 
-/// "Payments  N of M payments" and the page's introduction.
-fn heading(ui: &mut Ui, db: &BudgetDb, t: &Tokens, count: usize) {
-    ui.horizontal(|ui| {
-        ui.heading("Payments");
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(format!("{count} of {} {}", db.payments.len(), payments_noun(db.payments.len())))
-                .color(t.text_muted),
-        );
-    });
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new("Manage recurring and one-time payments, including historical records.")
-            .color(t.text_muted),
-    );
-    ui.add_space(16.0);
-}
-
 fn column_headings(ui: &mut Ui, t: &Tokens, columns: &Columns, width: f32) {
     let (header, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
     for (text, offset, align) in [
         ("Payment", columns.name, Align2::LEFT_CENTER),
         ("Amount", columns.amount_right, Align2::RIGHT_CENTER),
-        ("Schedule / dates", columns.schedule, Align2::LEFT_CENTER),
+        ("Schedule", columns.schedule, Align2::LEFT_CENTER),
         ("Status", columns.status, Align2::LEFT_CENTER),
-        ("Actions", columns.actions, Align2::LEFT_CENTER),
     ] {
         ui.painter().text(
             Pos2::new(header.left() + offset, header.center().y),
@@ -556,8 +478,8 @@ fn row_text(ui: &Ui, payment: &Payment, row: Rect, columns: &Columns, t: &Tokens
         Align2::RIGHT_CENTER,
         money(payment.amount, true),
         font(ui, SEMI),
-        // The colour follows the sign the amount is printed with, so a value that shows no minus is never red.
-        if payment.disabled { t.text_muted } else if is_negative(payment.amount, true) { t.negative } else { t.positive },
+        // The colour follows the sign the amount is printed with, so a value that shows no minus never looks like a bill.
+        if payment.disabled { t.text_muted } else if is_negative(payment.amount, true) { t.expense } else { t.positive },
     );
     truncated(ui, Pos2::new(x + columns.schedule, label_y), schedule, egui::TextStyle::Body.resolve(ui.style()), t.text, columns.schedule_width);
     truncated(ui, Pos2::new(x + columns.schedule, detail_y), start_label, font(ui, CAPTION), t.text_muted, columns.schedule_width);
@@ -612,8 +534,9 @@ struct Columns {
 
 impl Columns {
     fn new(width: f32) -> Self {
+        // A wide window shares its extra room, so an amount stays near the name it belongs to.
         let schedule_width = if width >= 1000.0 {
-            220.0
+            width * 0.3
         } else if width >= 790.0 {
             190.0
         } else {

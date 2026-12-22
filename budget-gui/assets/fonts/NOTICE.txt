@@ -1,0 +1,10 @@
+Archivo, version 2.001
+Copyright 2020 The Archivo Project Authors (https://github.com/Omnibus-Type/Archivo)
+Licensed under the SIL Open Font License, Version 1.1. See OFL.txt.
+
+These files are modified versions of the upstream variable font:
+- Archivo-Text.ttf      weight 430, width 92
+- Archivo-TextSemi.ttf  weight 620, width 90
+- Archivo-Wide.ttf      weight 640, width 116
+Each is a fixed cut of the Latin and Latin Extended characters. The tabular figures are the default
+figures and all have the same width, line and word spacing are adjusted, and the family is named Budget Archivo.

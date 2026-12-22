@@ -10,9 +10,9 @@ function respond(result){const calls=[];globalThis.fetch=async(...args)=>{calls.
 const reset=()=>{online(true);connection.reachable=true};
 
 test('offline is amber, plain and says what is waiting',()=>{
- assert.deepEqual(syncStatus({...base,offline:true,pending:3}),{status:'Offline, changes saved on this phone',kind:'pending',detail:'3 changes waiting · last synced 5 min ago'});
- assert.equal(syncStatus({...base,offline:true,pending:1}).detail,'1 change waiting · last synced 5 min ago');
- assert.deepEqual(syncStatus({...base,offline:true}),{status:'Offline, changes saved on this phone',kind:'pending',detail:'Nothing waiting · last synced 5 min ago'});
+ assert.deepEqual(syncStatus({...base,offline:true,pending:3}),{status:'Offline, changes saved on this phone',kind:'pending',detail:'3 changes waiting, last synced 5 min ago'});
+ assert.equal(syncStatus({...base,offline:true,pending:1}).detail,'1 change waiting, last synced 5 min ago');
+ assert.deepEqual(syncStatus({...base,offline:true}),{status:'Offline, changes saved on this phone',kind:'pending',detail:'Nothing waiting, last synced 5 min ago'});
 });
 test('offline outranks an old sync error, so it is never red',()=>{
  const shown=syncStatus({...base,offline:true,pending:1,syncError:'Failed to fetch'});

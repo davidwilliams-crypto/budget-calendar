@@ -13,6 +13,8 @@ const DAY_HEADER_H: f32 = 19.0;
 const COMPACT_ROW_H: f32 = 18.0;
 const STRIP_H: f32 = 16.0;
 const PAD: f32 = 8.0;
+/// A payment row's baseline below the row's middle: half the height of a capital letter.
+const ROW_BASELINE: f32 = 4.75;
 
 /// Stable transaction identity survives redraws and month navigation while dragging.
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +80,12 @@ impl MonthLayout {
     }
 }
 
+/// The height at which every payment of the month is listed, with no "+N".
+pub fn full_height(view: &MonthView) -> f32 {
+    let weeks = view.cells.chunks(7).map(|week| week.iter().filter(|c| c.in_month).map(|c| c.rows.len()).max().unwrap_or(0));
+    HEADER_H + 2.0 + weeks.map(|rows| DAY_HEADER_H + STRIP_H + rows as f32 * COMPACT_ROW_H).sum::<f32>()
+}
+
 #[derive(Clone, Copy)]
 struct CellLayout { header: Rect, body: Rect, footer: Rect, row_h: f32, visible: usize }
 
@@ -122,10 +130,10 @@ fn aligned_line(p: &Painter, pos: Pos2, s: &str, font: FontId, color: Color32, m
     job.wrap = TextWrapping::truncate_at_width(max_w);
     let g = p.layout_job(job);
     let w = g.size().x;
-    // With reduced leading, font baselines can leave the ink below the logical
-    // line. Center the actual glyph mesh so descenders stay inside the row.
-    let center_y = if line_height.is_some() && g.mesh_bounds.is_positive() { g.mesh_bounds.center().y } else { g.size().y / 2.0 };
-    p.galley(pos - Vec2::new(if right { w } else { 0.0 }, center_y), g, color);
+    // A row's name and amount share one baseline, whatever their sizes and whichever letters have descenders.
+    let baseline = g.rows.first().and_then(|row| row.glyphs.first().map(|glyph| row.pos.y + glyph.pos.y));
+    let lift = match baseline { Some(y) if line_height.is_some() => y - ROW_BASELINE, _ => g.size().y / 2.0 };
+    p.galley(pos - Vec2::new(if right { w } else { 0.0 }, lift), g, color);
     w
 }
 
@@ -152,21 +160,19 @@ fn pill_colors(t: &Tokens, color: Color32) -> (Color32, Color32) {
 }
 
 /// The today marker's (fill, day number): the user's today colour with a readable foreground derived from it.
-/// The stock lime marker takes pure black (Framer Remix `on-highlight`); a custom colour gets derived ink.
-fn today_pill_colors(t: &Tokens) -> (Color32, Color32) {
-    (t.today, if t.today == theme::HIGHLIGHT { theme::pure_ink(t.today) } else { theme::on(t.today) })
-}
+fn today_pill_colors(t: &Tokens) -> (Color32, Color32) { (t.today, theme::on(t.today)) }
 
 /// A balance strip's (background, ink). A repeated balance recedes to faint ink; the strip of a day whose
-/// balance moved reads in full ink. The labelled strips (Max, Min, Low) carry their own pair.
-fn strip_colors(t: &Tokens, kind: BalKind, changed: bool) -> (Color32, Color32) {
+/// balance moved reads in full ink. The labelled strips (highest, lowest, low) carry their own pair; the
+/// ordinary one lies directly on the cell's `fill` unless the user chose a balance colour.
+fn strip_colors(t: &Tokens, kind: BalKind, changed: bool, fill: Color32) -> (Color32, Color32) {
     match kind {
         BalKind::Max => (t.max.0, t.max.1),
         BalKind::Min => (t.min.0, t.min.1),
         BalKind::Low => (t.low.0, t.low.1),
         BalKind::Normal => {
             // The strip tint follows the chosen balance colour, so the ink is nudged to read on it.
-            let bg = tint(t.surface, t.bal.0, 0.5);
+            let bg = if t.custom_balance { tint(t.surface, t.bal.0, 0.5) } else { fill };
             (bg, theme::legible(if changed { t.text } else { t.text_faint }, bg))
         }
     }
@@ -204,11 +210,10 @@ fn day_number_ink(t: &Tokens, cell: &CellData, fill: Color32, today: i32) -> Col
 fn cell_fill(t: &Tokens, cell: &CellData, hovered: bool, grace: bool, today: i32) -> Color32 {
     if !cell.in_month { t.other_month }
     else if hovered { t.surface_hover }
-    else if grace { tint(t.surface, t.important, if t.dark { 0.22 } else { 0.16 }) }
-    // The stock lime is so bright that a 12% wash reads as olive on black: a faint wash, with the pill and top bar doing the marking.
-    else if cell.is_today { tint(t.surface, t.today, if t.today == theme::HIGHLIGHT { if t.dark { 0.05 } else { 0.10 } } else if t.dark { 0.12 } else { 0.07 }) }
-    else if cell.weekend && !t.custom_cells { t.weekend }
+    else if grace { tint(t.surface, t.accent, if t.dark { 0.28 } else { 0.16 }) }
+    else if cell.is_today { tint(t.surface, t.today, if t.dark { 0.05 } else { 0.10 }) }
     else if cell.date < today { t.past }
+    else if cell.weekend && !t.custom_cells { t.weekend }
     else { t.future }
 }
 
@@ -256,7 +261,7 @@ const ROW_DETAILS_ID: &str = "calendar-row-details";
 /// through the payment rows and +N buttons only. `Response::context_menu` re-registers a response
 /// with `Sense::click()`, which would make it focusable again, so the response is marked as
 /// already sensing that.
-fn pointer_only(ui: &Ui, rect: Rect, id: egui::Id) -> egui::Response {
+pub fn pointer_only(ui: &Ui, rect: Rect, id: egui::Id) -> egui::Response {
     let mut response = ui.interact(rect, id, Sense::CLICK);
     response.sense |= Sense::FOCUSABLE;
     response
@@ -288,23 +293,24 @@ pub fn show(ui: &mut Ui, view: &MonthView, t: &Tokens, sunday_first: bool, today
     let layout = MonthLayout::new(outer, &demand);
     let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(outer));
     let mut clicked = None;
-    p.rect(outer, theme::RADIUS, t.surface, Stroke::new(1.0_f32, t.border), StrokeKind::Inside);
+    // The weekday names stand on the page; only the days themselves are a surface.
+    let grid = Rect::from_min_max(Pos2::new(outer.min.x, layout.grid.min.y - 1.0), outer.max);
+    p.rect_filled(grid, theme::RADIUS, t.other_month);
     let cw = layout.grid.width() / 7.0;
-    let hair = Stroke::new(1.0_f32, tint(t.surface, t.border, 0.8));
+    let hair = Stroke::new(1.0_f32, t.border);
     for c in 0..7 {
         let w = if sunday_first { c } else { (c + 1) % 7 };
-        // Full names when there is room, otherwise the 3-letter abbreviation; always small caps-style.
-        let name = (if cw >= 120.0 { WEEKDAYS[w] } else { &WEEKDAYS[w][..3] }).to_uppercase();
+        // Full names when there is room, otherwise the 3-letter abbreviation.
+        let name = (if cw >= 120.0 { WEEKDAYS[w] } else { &WEEKDAYS[w][..3] }).to_string();
         let weekend = w == 0 || w == 6;
         let header_cell = Rect::from_min_size(Pos2::new(layout.inner.min.x + cw * c as f32, layout.header.min.y), Vec2::new(cw, layout.header.height()));
         let mut hfont = font(ui, SEMI);
-        hfont.size = 11.5;
-        let mut job = LayoutJob::simple_singleline(name, hfont, if weekend { t.text_muted } else { t.text });
-        job.sections[0].format.extra_letter_spacing = 0.6;
+        hfont.size = 12.5;
+        let hcol = theme::legible(if weekend { t.text_faint } else { t.text_muted }, t.bg);
+        let mut job = LayoutJob::simple_singleline(name, hfont, hcol);
         job.wrap = TextWrapping::truncate_at_width((cw - PAD * 2.0).max(0.0));
         let hp = p.with_clip_rect(header_cell);
         let g = hp.layout_job(job);
-        let hcol = if weekend { t.text_muted } else { t.text };
         hp.galley(Pos2::new(header_cell.min.x + PAD, header_cell.center().y - g.size().y / 2.0), g, hcol);
     }
     // Valid payment days of the transaction hovered in the previous frame (01 §3.12, 05 §1.8);
@@ -330,7 +336,8 @@ pub fn show(ui: &mut Ui, view: &MonthView, t: &Tokens, sunday_first: bool, today
         let (r, c) = (i / 7, i % 7);
         let rect = layout.cell(i);
         let last = r + 1 == rows;
-        let cr = CornerRadius { nw: 0, ne: 0, sw: if last && c == 0 { theme::RADIUS } else { 0 }, se: if last && c == 6 { theme::RADIUS } else { 0 } };
+        let corner = |at: bool| if at { theme::RADIUS } else { 0 };
+        let cr = CornerRadius { nw: corner(r == 0 && c == 0), ne: corner(r == 0 && c == 6), sw: corner(last && c == 0), se: corner(last && c == 6) };
         let resp = pointer_only(ui, rect, ui.id().with(("cell", cell.date)));
         if cell.in_month && !dragging {
             resp.context_menu(|ui| {
@@ -355,15 +362,12 @@ pub fn show(ui: &mut Ui, view: &MonthView, t: &Tokens, sunday_first: bool, today
         if target == Some(i) && dragged.as_ref().is_some_and(|d| d.date != cell.date) { fill = tint(fill, t.accent, 0.12); }
         p.rect_filled(rect, cr, fill);
         if cell.is_today && cell.in_month {
-            // Today is findable at a glance: 1px inset border plus a 2px bar along the top edge.
-            // The fill above is unchanged in geometry, so row layout is unaffected.
-            p.rect_stroke(rect, cr, Stroke::new(1.0_f32, tint(fill, t.today, 0.85)), StrokeKind::Inside);
-            p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)), 0, t.today);
+            // Today is findable at a glance: the lamp colour rings the whole day.
+            p.rect_stroke(rect, cr, Stroke::new(2.0_f32, t.today), StrokeKind::Inside);
         }
         if let Some(f) = cell_filter(ui, &p.with_clip_rect(rect), cell, rect, cr, t, fill, today, decimals, &resp, changed[i], filtered) { clicked = Some(f); }
     }
     if ui.ctx().data(|d| d.get_temp::<Vec<i32>>(grace_id)).unwrap_or_default() != grace { ui.ctx().request_repaint(); }
-    p.hline(layout.inner.x_range(), layout.grid.min.y - 0.5, hair);
     for r in 1..rows { p.hline(layout.inner.x_range(), layout.cell(r * 7).min.y - 0.5, hair); }
     for c in 1..7 { p.vline(layout.inner.min.x + cw * c as f32 - 0.5, layout.grid.y_range(), hair); }
 
@@ -493,10 +497,9 @@ fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, corner: Co
         let fp = p.with_clip_rect(sr);
         // Ordinary days paint only the number; the few days that matter (lowest, highest, below the
         // minimum) get a labelled, fully tinted strip so they become the accents of the grid.
-        let (strip_bg, strip_fg) = strip_colors(t, b.kind, changed);
-        let label = match b.kind { BalKind::Max => Some("Max"), BalKind::Min => Some("Min"), BalKind::Low => Some("Low"), BalKind::Normal => None };
-        fp.rect_filled(sr, corner, strip_bg);
-        fp.hline((sr.min.x + 4.0)..=(sr.max.x - 4.0), sr.min.y, Stroke::new(1.0_f32, tint(t.surface, t.border, 0.7)));
+        let (strip_bg, strip_fg) = strip_colors(t, b.kind, changed, fill);
+        let label = match b.kind { BalKind::Max => Some("Highest"), BalKind::Min => Some("Lowest"), BalKind::Low => Some("Low"), BalKind::Normal => None };
+        if strip_bg != fill { fp.rect_filled(if cell.is_today { sr.shrink2(Vec2::new(2.0, 0.0)).with_max_y(sr.max.y - 2.0) } else { sr }, CornerRadius { nw: 0, ne: 0, ..corner }, strip_bg); }
         let cy = sr.center().y;
         let fg = strip_figure_color(t, strip_bg, strip_fg, is_negative(balance_display(b.value, decimals), decimals));
         let fid = font(ui, CAPTION);
@@ -509,10 +512,10 @@ fn cell_filter(ui: &mut Ui, p: &Painter, cell: &CellData, rect: Rect, corner: Co
         let amount_left = sr.max.x - 6.0 - amount.size().x;
         if let Some(label) = label {
             let label_width = fp.layout_no_wrap(label.to_string(), fid.clone(), strip_fg).size().x;
-            let label_x = sr.min.x + 15.0;
+            let label_x = sr.min.x + if b.kind == BalKind::Low { 21.0 } else { 15.0 };
             if label_x + label_width + 8.0 <= amount_left {
                 if b.kind == BalKind::Low {
-                    fp.text(Pos2::new(sr.min.x + 6.0, cy), Align2::LEFT_CENTER, ph::WARNING, fid.clone(), strip_fg);
+                    fp.text(Pos2::new(label_x - 4.0, cy), Align2::RIGHT_CENTER, ph::WARNING, fid.clone(), strip_fg);
                 } else {
                     fp.circle_filled(Pos2::new(sr.min.x + 9.0, cy), 2.5, strip_fg);
                 }
@@ -614,7 +617,7 @@ fn draw_row(ui: &mut Ui, p: &Painter, row: &TranRow, rr: Rect, t: &Tokens, fill:
         _ => None,
     };
     let income = !is_negative(row.value, decimals) && row.value > 0.0;
-    let amount_col = if row.disabled { t.disabled } else if is_negative(row.value, decimals) { t.negative } else { t.positive };
+    let amount_col = if row.disabled { t.disabled } else if is_negative(row.value, decimals) { t.expense } else { t.positive };
     // A 3px rounded accent bar marks income rows, so paydays stand out and polarity does not
     // depend on colour alone (expenses carry the U+2212 minus). Name positions stay fixed.
     // Row marks and text are made legible on the fill they actually sit on (hover, highlight or cell).
@@ -749,7 +752,7 @@ fn draw_drag_preview(ui: &Ui, payload: &DraggedTransaction, view: &MonthView, t:
     painter.rect(rect, 6, t.surface, Stroke::new(1.0_f32, t.accent), StrokeKind::Inside);
     let p = painter.with_clip_rect(rect.shrink(5.0));
     truncated(&p, Pos2::new(rect.min.x + 9.0, rect.min.y + 15.0), &name, font(ui, SEMI), t.text, rect.width() - 18.0);
-    truncated(&p, Pos2::new(rect.min.x + 9.0, rect.min.y + 36.0), &format!("{} · drop on a date", money(payload.amount, true)), font(ui, CAPTION), t.text_muted, rect.width() - 18.0);
+    truncated(&p, Pos2::new(rect.min.x + 9.0, rect.min.y + 36.0), &format!("{}, drop on a date", money(payload.amount, true)), font(ui, CAPTION), t.text_muted, rect.width() - 18.0);
 }
 
 /// Small RichText recipes shared with main.rs.
@@ -877,7 +880,9 @@ mod tests {
     fn nothing_paints_square_over_the_rounded_bottom_corners() {
         // The balance strips of the last week used to fill the corners the card rounds off.
         let (ctx, t) = context();
-        let view = fixture(5, 1);
+        let mut view = fixture(5, 1);
+        // Only a labelled day (here the highest) paints a strip of its own.
+        for corner in [28, 34] { view.cells[corner].balance.as_mut().unwrap().kind = BalKind::Max; }
         frame(&ctx, &t, &view, Vec2::new(900.0, 700.0), vec![]);
         let (output, _) = frame(&ctx, &t, &view, Vec2::new(900.0, 700.0), vec![]);
         let filled: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
@@ -903,7 +908,9 @@ mod tests {
         let (amount, amount_clip) = shapes.iter().find(|(s, _)| s.galley.job.text == "123.45").unwrap();
         let name_ink = name.galley.mesh_bounds.translate(name.pos.to_vec2());
         let amount_ink = amount.galley.mesh_bounds.translate(amount.pos.to_vec2());
-        assert!((name_ink.center().y - amount_ink.center().y).abs() < 0.5, "name and amount must share one line");
+        let baseline = |text: &egui::epaint::TextShape| text.pos.y + text.galley.rows[0].pos.y + text.galley.rows[0].glyphs[0].pos.y;
+        assert!((baseline(name) - baseline(amount)).abs() < 0.01, "name and amount must share one baseline");
+        assert!(name_clip.expand(0.01).contains_rect(name_ink), "descenders stay inside the row: {name_ink:?} in {name_clip:?}");
         assert!(name_clip.max.x <= amount_clip.min.x, "name and amount must have disjoint clips");
         assert!(name_clip.height() <= 18.01);
         assert!(name.galley.job.sections[0].format.font_id.size >= 14.0);
@@ -1497,7 +1504,7 @@ mod tests {
             // Balance strips: the label and ordinary figure, and a negative figure, on every strip kind.
             for kind in [BalKind::Normal, BalKind::Max, BalKind::Min, BalKind::Low] {
                 for changed in [false, true] {
-                    let (bg, ink) = strip_colors(&t, kind, changed);
+                    let (bg, ink) = strip_colors(&t, kind, changed, t.past);
                     check(&format!("{kind:?} strip ink (changed {changed})"), ink, bg);
                     check(&format!("{kind:?} strip negative figure (changed {changed})"), strip_figure_color(&t, bg, ink, true), bg);
                 }
@@ -1520,7 +1527,7 @@ mod tests {
             }
             // Transaction amounts on the surface (the hovered row is checked in the frame test below, where the
             // painter's own legibility step applies); the +N and add buttons' accent on their tint.
-            for (name, color) in [("positive", t.positive), ("negative", t.negative), ("disabled", t.disabled)] {
+            for (name, color) in [("positive", t.positive), ("expense", t.expense), ("negative", t.negative), ("disabled", t.disabled)] {
                 check(&format!("{name} amount on the surface"), color, t.surface);
             }
             check("accent on the hover tint", t.accent, row_ground(&t, t.surface, None, false, true));
@@ -1529,7 +1536,7 @@ mod tests {
                 for (hovered, grace) in [(false, false), (true, false), (false, true)] {
                     let fill = cell_fill(&t, cell, hovered, grace, today);
                     let ground = row_ground(&t, fill, None, false, false);
-                    for (name, color) in [("positive", t.positive), ("negative", t.negative), ("disabled", t.disabled), ("text", t.text), ("+N accent", t.accent)] {
+                    for (name, color) in [("positive", t.positive), ("expense", t.expense), ("negative", t.negative), ("disabled", t.disabled), ("text", t.text), ("+N accent", t.accent)] {
                         check(&format!("{name} on the {fill:?} cell"), theme::legible(color, ground), ground);
                     }
                 }

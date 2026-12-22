@@ -395,8 +395,8 @@ impl PaymentEditor {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, FIELD_GAP);
             ui.heading(if self.payment_id.is_some() { "Edit payment" } else { "Add payment" });
             ui.label(RichText::new(match (self.payment_id, self.split_date) {
-                (Some(_), Some(date)) => format!("Payment schedule · Opened from {}", sdate(date)),
-                (Some(_), None) => "Payment schedule · All occurrences".into(),
+                (Some(_), Some(date)) => format!("The whole payment, opened from {}", sdate(date)),
+                (Some(_), None) => "The whole payment, on every date".into(),
                 _ => "Create a one-time or repeating payment".into(),
             }).color(t.text_muted));
             ui.add_space(2.0);
@@ -412,13 +412,13 @@ impl PaymentEditor {
                     if self.focus_description { response.request_focus(); self.focus_description = false; }
                     let response = amount_field(ui, &mut self.amount, &mut self.amount_kind, t);
                     enter |= submitted(ui, &response);
-                    ui.checkbox(&mut self.enabled, "Enabled in calendar");
+                    theme::checkbox(ui, true, &mut self.enabled, "Enabled in calendar");
                     field(ui, "Category (optional)", t, |ui, label| {
                         ui.horizontal(|ui| {
-                            let width = (ui.available_width() - 110.0).max(100.0);
-                            let response = ui.add(TextEdit::singleline(&mut self.category).desired_width(width).hint_text("e.g. Home")).labelled_by(label);
+                            let width = (ui.available_width() - 126.0).max(100.0);
+                            let response = ui.add(theme::input(TextEdit::singleline(&mut self.category)).desired_width(width).hint_text(theme::hint(t, "e.g. Home"))).labelled_by(label);
                             enter |= submitted(ui, &response);
-                            ComboBox::from_id_salt("payment_category_picker").selected_text("Choose…").width(92.0).show_ui(ui, |ui| {
+                            ComboBox::from_id_salt("payment_category_picker").selected_text("Choose…").width(98.0).show_ui(ui, |ui| {
                                 ui.selectable_value(&mut self.category, String::new(), "No category");
                                 for category in db.categories() { ui.selectable_value(&mut self.category, category.clone(), category); }
                             }).response.labelled_by(label);
@@ -449,7 +449,7 @@ impl PaymentEditor {
                                 ui.horizontal(|ui| {
                                     // The unit sits beside the number, so the box leaves room for it.
                                     let width = (ui.available_width() - 80.0).max(100.0);
-                                    let response = ui.add(TextEdit::singleline(&mut self.frequency).desired_width(width).hint_text("1")).labelled_by(label);
+                                    let response = ui.add(theme::input(TextEdit::singleline(&mut self.frequency)).desired_width(width).hint_text(theme::hint(t, "1"))).labelled_by(label);
                                     enter |= submitted(ui, &response);
                                     ui.label(RichText::new(unit).color(t.text));
                                 });
@@ -491,13 +491,13 @@ impl PaymentEditor {
                     // A fixed id keeps the disclosure open or closed while the count in its title changes.
                     egui::CollapsingHeader::new(self.more_options_title()).id_salt("more_schedule_options").show(ui, |ui| {
                         ui.add_enabled_ui(self.weekend_options_enabled(), |ui| {
-                            ui.checkbox(&mut self.no_weekends, "Move weekend payments to a business day");
+                            theme::checkbox(ui, true, &mut self.no_weekends, "Move weekend payments to a business day");
                             ui.add_enabled_ui(self.no_weekends, |ui| {
-                                ui.checkbox(&mut self.early_pay, "Use the previous business day");
+                                theme::checkbox(ui, true, &mut self.early_pay, "Use the previous business day");
                             });
                         });
                         ui.add_enabled_ui(self.tentative_enabled(), |ui| {
-                            ui.checkbox(&mut self.tentative, "Tentative");
+                            theme::checkbox(ui, true, &mut self.tentative, "Tentative");
                         });
                         if !self.tentative_enabled() {
                             ui.label(RichText::new("Loan payments cannot be tentative.").color(t.text_muted));
@@ -507,13 +507,13 @@ impl PaymentEditor {
                         }
                         // A tentative payment's valid days are its whole period, so grace does not apply.
                         ui.add_enabled_ui(!self.tentative, |ui| {
-                            let response = text_field(ui, "Grace period · days", &mut self.grace, "0", t)
+                            let response = text_field(ui, "Grace period (days)", &mut self.grace, "0", t)
                                 .on_hover_text("Days after the due date on which paying still counts as on time; highlighted when you hover the payment. 0 turns it off.");
                             enter |= submitted(ui, &response);
                         });
-                        ui.checkbox(&mut self.reminder, "Reminder")
+                        theme::checkbox(ui, true, &mut self.reminder, "Reminder")
                             .on_hover_text("A marker for your own reference. It does not change amounts, dates or balances.");
-                        ui.add_enabled(self.sticky_enabled(), egui::Checkbox::new(&mut self.sticky, "Carry changed amounts forward"))
+                        theme::checkbox(ui, self.sticky_enabled(), &mut self.sticky, "Carry changed amounts forward")
                             .on_disabled_hover_text("Not available for loans: the carried amounts would overpay the loan.")
                             .on_hover_text("Later occurrences keep the last amount you changed before them, until the next change. Off: each occurrence uses the payment's amount unless you change it.");
                     });
@@ -615,17 +615,16 @@ impl TransactionEditor {
                         };
                         ui.label(RichText::new(help).color(t.text_muted));
                     });
-                    ui.label(RichText::new(format!("Notes and status apply only to {}.", sdate(self.date))).color(t.text_muted));
-                    field(ui, "Status · Selected date only", t, |ui, label| {
+                    field(ui, "Status on this date", t, |ui, label| {
                         ComboBox::from_id_salt("transaction_status").width(ui.available_width()).selected_text(flag_label(self.flag)).show_ui(ui, |ui| {
                             for (flag, text) in [(FLAG_NONE, "None"), (FLAG_PAID, "Paid"), (FLAG_IMPORTANT, "Important")] {
                                 ui.selectable_value(&mut self.flag, flag, text);
                             }
                         }).response.labelled_by(label);
                     });
-                    field(ui, "Note · Optional · Selected date only", t, |ui, label| {
-                        ui.add(TextEdit::multiline(&mut self.note).desired_width(f32::INFINITY).desired_rows(3)
-                            .hint_text("Add a note for this date")).labelled_by(label);
+                    field(ui, "Note on this date (optional)", t, |ui, label| {
+                        ui.add(TextEdit::multiline(&mut self.note).margin(egui::Margin::symmetric(10, 7)).desired_width(f32::INFINITY).desired_rows(3)
+                            .hint_text(theme::hint(t, "Add a note for this date"))).labelled_by(label);
                     });
                 });
                 if self.loan_payment {
@@ -656,9 +655,9 @@ impl TransactionEditor {
 }
 
 pub(crate) fn form_section(ui: &mut egui::Ui, title: &str, t: &Tokens, body: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(t.bg).corner_radius(8).inner_margin(16).show(ui, |ui| {
+    egui::Frame::new().inner_margin(egui::Margin { top: 4, bottom: 8, left: 0, right: 8 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).strong().color(t.text));
+        ui.label(RichText::new(title).text_style(theme::ts(theme::SECTION)).color(t.text));
         ui.add_space(2.0);
         body(ui);
     });
@@ -677,7 +676,7 @@ pub(crate) fn field<R>(ui: &mut egui::Ui, label: &str, t: &Tokens, add: impl FnO
 }
 fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str, t: &Tokens) -> egui::Response {
     field(ui, label, t, |ui, label| {
-        ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY).hint_text(hint)).labelled_by(label)
+        ui.add(theme::input(TextEdit::singleline(value)).desired_width(f32::INFINITY).hint_text(theme::hint(t, hint))).labelled_by(label)
     })
 }
 /// One dialog footer for every form: an optional destructive ghost action on the left, then
@@ -745,38 +744,18 @@ fn select_all(ui: &egui::Ui, response: &egui::Response, text: &str) {
 /// The trash icon and text of a footer's destructive ghost action.
 fn destructive_label(text: &str) -> String { format!("{}  {text}", ph::TRASH) }
 
-/// Height shared by the amount input, the date input's picker button and the polarity control.
-const CONTROL_HEIGHT: f32 = 34.0;
-
-/// The colour that marks an amount kind: expenses negative, income positive.
+/// The colour of an amount: money in is green, an ordinary bill is ink. Red is for trouble.
 fn kind_color(kind: AmountKind, t: &Tokens) -> egui::Color32 {
-    match kind { AmountKind::Expense => t.negative, AmountKind::Income => t.positive }
+    match kind { AmountKind::Expense => t.expense, AmountKind::Income => t.positive }
 }
 
 /// Expense/Income as a two-segment control styled like the Calendar/Payments tabs.
 fn polarity_control(ui: &mut egui::Ui, kind: &mut AmountKind, label: egui::Id, t: &Tokens) {
-    egui::Frame::new().fill(t.bg).stroke(egui::Stroke::new(1.0_f32, t.border)).corner_radius(8).inner_margin(3).show(ui, |ui| {
+    theme::segment_track(t, t.surface).show(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for (candidate, text) in [(AmountKind::Expense, "Expense"), (AmountKind::Income, "Income")] {
-            let selected = *kind == candidate;
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(84.0, CONTROL_HEIGHT - 8.0), egui::Sense::click());
-            let response = response.labelled_by(label).on_hover_cursor(egui::CursorIcon::PointingHand);
-            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, text));
-            if response.clicked() { *kind = candidate; }
-            let selected = *kind == candidate;
-            let hovered = response.hovered();
-            let painter = ui.painter();
-            if selected {
-                painter.rect(rect, 6, t.surface, egui::Stroke::new(1.0_f32, t.border), egui::StrokeKind::Inside);
-            } else if hovered {
-                painter.rect_filled(rect, 6, t.surface_hover);
-            }
-            if response.has_focus() {
-                painter.rect_stroke(rect.expand(1.0), 7, egui::Stroke::new(2.0_f32, t.accent), egui::StrokeKind::Outside);
-            }
-            let color = if selected { kind_color(candidate, t) } else if hovered { t.text } else { t.text_muted };
-            let style = if selected { theme::ts(theme::SEMI) } else { egui::TextStyle::Body };
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, style.resolve(ui.style()), color);
+            let size = egui::vec2(84.0, theme::CONTROL - 6.0);
+            if theme::segment(ui, t, t.surface, size, text, text, *kind == candidate, true).labelled_by(label).clicked() { *kind = candidate; }
         }
     });
 }
@@ -787,9 +766,8 @@ fn amount_field(ui: &mut egui::Ui, amount: &mut String, kind: &mut AmountKind, t
             polarity_control(ui, kind, label, t);
             ui.add_space(4.0);
             // The figure takes the chosen polarity's colour, so the sign is clear before typing.
-            let response = ui.add(TextEdit::singleline(amount).desired_width(ui.available_width()).hint_text("0.00")
-                .min_size(egui::vec2(0.0, CONTROL_HEIGHT)).text_color(kind_color(*kind, t))
-                .vertical_align(egui::Align::Center).horizontal_align(egui::Align::RIGHT)).labelled_by(label);
+            let response = ui.add(theme::input(TextEdit::singleline(amount)).desired_width(ui.available_width()).hint_text(theme::hint(t, "0.00"))
+                .text_color(kind_color(*kind, t)).horizontal_align(egui::Align::RIGHT)).labelled_by(label);
             select_all_on_focus(ui, &response, amount);
             response
         }).inner
@@ -827,12 +805,11 @@ fn date_field(ui: &mut egui::Ui, label: &str, id: &str, value: &mut String, pick
     let mut entered = false;
     let button = field(ui, label, t, |ui, label| ui.horizontal(|ui| {
         // The icon button is 36px wide, so the input lines up with full-width fields' right edge.
-        // desired_width excludes the TextEdit's own horizontal margins (4px each side).
-        let width = (ui.available_width() - 36.0 - ui.spacing().item_spacing.x - 8.0).max(100.0);
-        let response = ui.add(TextEdit::singleline(value).desired_width(width).hint_text("YYYY-MM-DD")
-            .min_size(egui::vec2(0.0, CONTROL_HEIGHT)).vertical_align(egui::Align::Center)).labelled_by(label);
+        // desired_width excludes the field's own horizontal margins (10px each side).
+        let width = (ui.available_width() - 36.0 - ui.spacing().item_spacing.x - 20.0).max(100.0);
+        let response = ui.add(theme::input(TextEdit::singleline(value)).desired_width(width).hint_text(theme::hint(t, "YYYY-MM-DD"))).labelled_by(label);
         entered = submitted(ui, &response);
-        let button = ui.add_sized([36.0, CONTROL_HEIGHT], egui::Button::new(RichText::new(ph::CALENDAR_BLANK).color(t.text))
+        let button = ui.add_sized([36.0, theme::CONTROL], egui::Button::new(RichText::new(ph::CALENDAR_BLANK).color(t.text))
             .fill(t.surface).stroke(egui::Stroke::new(1.0_f32, t.border_strong)).corner_radius(7));
         if button.has_focus() {
             ui.painter().rect_stroke(button.rect.expand(1.0), 8, egui::Stroke::new(2.0_f32, t.accent), egui::StrokeKind::Outside);
@@ -860,21 +837,26 @@ fn date_field(ui: &mut egui::Ui, label: &str, id: &str, value: &mut String, pick
 /// `today` is the app's date, which is the household's for a shared budget (and `--today` when given):
 /// the Today button must agree with the calendar's today marker, not with this computer's clock.
 fn date_picker(ui: &mut egui::Ui, picker: &mut DatePicker, selected: &str, today: i32, t: &Tokens) -> Option<i32> {
-    ui.set_width(266.0);
-    ui.spacing_mut().item_spacing = egui::vec2(4.0, 5.0);
+    // Seven columns of one width, with the arrows over the first and the last.
+    let cell_size = egui::vec2(36.0, 32.0);
+    ui.set_width(7.0 * cell_size.x + 6.0 * 2.0);
+    ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
     let mut chosen = None;
     ui.horizontal(|ui| {
-        if ui.add_enabled(picker.month.ym() > Cal::from_int(DATE_MIN).ym(), egui::Button::new("‹")).on_hover_text("Previous month").clicked() {
-            picker.shift_month(-1);
-        }
-        ui.add_sized([190.0, 34.0], egui::Label::new(RichText::new(format!("{} {}", crate::names::MONTHS_LONG[picker.month.month() as usize], picker.month.year())).strong()));
-        if ui.add_enabled(picker.month.ym() < Cal::from_int(DATE_MAX).ym(), egui::Button::new("›")).on_hover_text("Next month").clicked() {
-            picker.shift_month(1);
-        }
+        let arrow = |ui: &mut egui::Ui, icon: &str, name: &str, enabled: bool| {
+            let button = ui.add_enabled_ui(enabled, |ui| theme::quiet_button(ui, egui::Button::new(icon).min_size(cell_size))).inner;
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+            button.on_hover_text(name).clicked()
+        };
+        if arrow(ui, ph::CARET_LEFT, "Previous month", picker.month.ym() > Cal::from_int(DATE_MIN).ym()) { picker.shift_month(-1); }
+        let title = format!("{} {}", crate::names::MONTHS_LONG[picker.month.month() as usize], picker.month.year());
+        let width = ui.available_width() - cell_size.x - ui.spacing().item_spacing.x;
+        ui.add_sized([width, cell_size.y], egui::Label::new(RichText::new(title).font(theme::wide(15.0))));
+        if arrow(ui, ph::CARET_RIGHT, "Next month", picker.month.ym() < Cal::from_int(DATE_MAX).ym()) { picker.shift_month(1); }
     });
-    Grid::new("date_picker_grid").spacing([4.0, 4.0]).show(ui, |ui| {
+    Grid::new("date_picker_grid").min_col_width(cell_size.x).spacing([2.0, 2.0]).show(ui, |ui| {
         for day in picker.headers() {
-            ui.add_sized([34.0, 24.0], egui::Label::new(RichText::new(day).color(t.text_muted)));
+            ui.add_sized([cell_size.x, 24.0], egui::Label::new(RichText::new(day).color(t.text_muted)));
         }
         ui.end_row();
         let offset = picker.leading_blanks();
@@ -882,9 +864,9 @@ fn date_picker(ui: &mut egui::Ui, picker: &mut DatePicker, selected: &str, today
             let day = cell - offset + 1;
             if let Some(date) = picker.choose(day) {
                 let selected = parse_iso_date(selected).ok() == Some(date);
-                if ui.add_sized([34.0, 32.0], egui::Button::new(day.to_string()).selected(selected))
+                if theme::pick_cell(ui, t, cell_size, &day.to_string(), &sdate(date), selected, date == today)
                     .on_hover_text(sdate(date)).clicked() { chosen = Some(date); }
-            } else { ui.allocate_space(egui::vec2(34.0, 32.0)); }
+            } else { ui.allocate_space(cell_size); }
             if cell % 7 == 6 { ui.end_row(); }
         }
     });

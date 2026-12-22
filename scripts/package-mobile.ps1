@@ -44,7 +44,7 @@ foreach ($name in @('package.json', 'README.md', 'ENGINE-CONTRACT.md', 'SERVER-C
     $files.Add($name, $path)
 }
 foreach ($rule in @(
-    @{ Directory = 'public'; Extensions = @('.mjs', '.js', '.html', '.css', '.webmanifest', '.png', '.wasm') },
+    @{ Directory = 'public'; Extensions = @('.mjs', '.js', '.html', '.css', '.webmanifest', '.png', '.wasm', '.woff2', '.txt') },
     @{ Directory = 'server'; Extensions = @('.mjs') }
 )) {
     $directory = Assert-SafePath (Join-Path $root ('budget-mobile/' + $rule.Directory))
