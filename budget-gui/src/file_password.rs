@@ -43,7 +43,7 @@ fn field(ui: &mut egui::Ui, label: &str, text: &mut String) -> egui::Response {
     let id = ui.label(label).id;
     let response = ui
         .add(
-            TextEdit::singleline(text)
+            theme::input(TextEdit::singleline(text))
                 .password(true)
                 .desired_width(ui.available_width()),
         )
@@ -65,7 +65,7 @@ impl App {
         let frame = t.card();
         let inner = (size - frame.total_margin().sum()).max(Vec2::splat(1.0));
         let id = egui::Id::new("save-encrypted");
-        egui::Modal::new(id).area(egui::Modal::default_area(id).default_size(size).constrain_to(bounds))
+        egui::Modal::new(id).area(egui::Modal::default_area(id).default_size(size))
             .frame(frame).show(ctx, |ui| {
                 ui.set_width(inner.x);
                 ui.set_height(inner.y);

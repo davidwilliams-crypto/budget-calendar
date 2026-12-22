@@ -1,10 +1,11 @@
 //! Design tokens (colour roles, type scale, spacing) and egui style setup.
 //!
-//! The stock tones follow the Framer Remix design system: true black (dark) or white (light) grounds,
-//! one electric blue for the main action and links, and one lime marker for today.
+//! The stock look is "Tideline" (docs/ux.md, "Visual system"): the balance is drawn as a water level. Its
+//! colours come from the app's own icon: harbour navy for ink and actions, sea green for money in and the
+//! water, and the one amber square for today. Red is kept for trouble, so ordinary bills are ink.
 //!
 //! Colours come from the user's `.budgetrc` palette. A colour that still has its stock value
-//! (light or dark default) is replaced by the Framer Remix tone of the same role; a colour the user
+//! (light or dark default) is replaced by the Tideline tone of the same role; a colour the user
 //! changed is honoured as-is, with a readable foreground derived from its luminance.
 
 use budget_core::config::{Colors, Theme};
@@ -14,23 +15,87 @@ use std::cell::RefCell;
 /// Keep Tab on the actions inside a menu. A focusable popup background traps
 /// keyboard users on a blank target and swallows Enter before it reaches an item.
 pub fn menu(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>, contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    let button = ui.button(label.into());
+    let button = quiet_button(ui, egui::Button::new(label.into()));
     egui::Popup::menu(&button).sense(egui::Sense::hover()).show(contents);
     button
 }
+
+/// A button that is only its label until the pointer or the keyboard reaches it: menus and the month controls.
+pub fn quiet_button(ui: &mut egui::Ui, button: egui::Button) -> egui::Response {
+    ui.scope(|ui| {
+        let visuals = &mut ui.style_mut().visuals;
+        let ink = visuals.widgets.inactive.fg_stroke.color;
+        let page = visuals.panel_fill;
+        let ring = visuals.selection.stroke;
+        let w = &mut visuals.widgets;
+        (w.inactive.weak_bg_fill, w.inactive.bg_stroke) = (Color32::TRANSPARENT, Stroke::NONE);
+        for (state, k) in [(&mut w.hovered, 0.08), (&mut w.active, 0.14), (&mut w.open, 0.08)] {
+            (state.weak_bg_fill, state.bg_stroke) = (tint(page, ink, k), Stroke::NONE);
+        }
+        let response = ui.add(button);
+        if response.has_focus() { ui.painter().rect_stroke(response.rect, RADIUS_BUTTON, ring, StrokeKind::Inside); }
+        response
+    }).inner
+}
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Height of every single-line field and the controls beside it.
+pub const CONTROL: f32 = 34.0;
+
+/// A form's text field: the same height and padding everywhere.
+pub fn input(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
+    edit.margin(egui::Margin::symmetric(10, 7)).min_size(Vec2::new(0.0, CONTROL)).vertical_align(egui::Align::Center)
+}
+
+/// A field's example text: quieter than what someone typed, still readable.
+pub fn hint(t: &Tokens, text: &str) -> egui::RichText { egui::RichText::new(text).color(t.text_muted) }
+
+/// A square check box. With the fields' corner radius egui draws a circle, which reads as one choice of several.
+pub fn checkbox(ui: &mut egui::Ui, enabled: bool, checked: &mut bool, label: &str) -> egui::Response {
+    ui.scope(|ui| {
+        let visuals = &mut ui.style_mut().visuals;
+        let ink = visuals.widgets.inactive.fg_stroke.color;
+        let w = &mut visuals.widgets;
+        for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active] {
+            state.corner_radius = CornerRadius::same(4);
+            if *checked { (state.bg_fill, state.bg_stroke, state.fg_stroke) = (ink, Stroke::new(1.0_f32, ink), Stroke::new(2.0_f32, on(ink))); }
+        }
+        ui.add_enabled(enabled, egui::Checkbox::new(checked, egui::RichText::new(label).color(ink)))
+    }).inner
+}
+
+/// The groove a row of `segment`s sits in, on a page or card of colour `ground`.
+pub fn segment_track(t: &Tokens, ground: Color32) -> egui::Frame {
+    egui::Frame::new().fill(tint(ground, t.text, 0.07)).corner_radius(10).inner_margin(3)
+}
+
+/// One of a few choices that exclude each other, in a `segment_track`: the chosen one is a raised tile.
+pub fn segment(ui: &mut egui::Ui, t: &Tokens, ground: Color32, size: Vec2, label: &str, name: &str, selected: bool, enabled: bool) -> egui::Response {
+    let track = tint(ground, t.text, 0.07);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response };
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, name));
+    let hovered = enabled && response.hovered();
+    let raised = if t.dark { tint(t.surface, t.text, 0.12) } else { t.surface };
+    let fill = if selected { raised } else if hovered { tint(track, t.text, 0.06) } else { track };
+    if fill != track { ui.painter().rect_filled(rect, 7, fill); }
+    if response.has_focus() { ui.painter().rect_stroke(rect.expand(1.0), 8, Stroke::new(2.0_f32, t.accent), StrokeKind::Outside); }
+    let ink = if !enabled { t.text_muted.gamma_multiply(0.6) } else { legible(if selected || hovered { t.text } else { t.text_muted }, fill) };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, ts(SEMI).resolve(ui.style()), ink);
+    response
+}
 
 /// 8-px spacing scale.
 pub const SP1: f32 = 4.0;
 pub const SP2: f32 = 8.0;
 pub const SP3: f32 = 16.0;
 pub const SP4: f32 = 24.0;
-/// Cards, tiles and dialogs (Framer Remix `radius-2xl`).
-pub const RADIUS: u8 = 18;
-/// Buttons (`radius-md`) and inputs (`radius-lg`).
+/// The large surfaces: the tide panel, the calendar, cards and dialogs.
+pub const RADIUS: u8 = 14;
+/// Buttons and fields.
 pub const RADIUS_BUTTON: u8 = 8;
-pub const RADIUS_INPUT: u8 = 10;
+pub const RADIUS_INPUT: u8 = 8;
 
 /// Named text styles beyond egui's built-ins (see `apply`).
 pub const TITLE: &str = "title";
@@ -39,6 +104,10 @@ pub const CAPTION: &str = "caption";
 pub const DAY: &str = "day";
 pub const SEMI: &str = "semi";
 pub const ICON: &str = "icon";
+/// The wide cut's font family: the month's name and the balances.
+pub const WIDE: &str = "wide";
+
+pub fn wide(size: f32) -> FontId { FontId::new(size, FontFamily::Name(WIDE.into())) }
 
 pub fn ts(name: &'static str) -> TextStyle { TextStyle::Name(name.into()) }
 pub fn font(ui: &egui::Ui, name: &'static str) -> FontId { ts(name).resolve(ui.style()) }
@@ -80,11 +149,10 @@ pub fn focus_ring_inside(ui: &egui::Ui, resp: &egui::Response, t: &Tokens) {
     }
 }
 
-/// The primary button's (rest, hover, pressed) fills. At rest it is the electric blue; on hover it
-/// swaps to ink (the text colour: white in dark, black in light), the Framer Remix "ink swap". A
-/// user-chosen accent keeps the older brighten-on-hover behaviour.
+/// The primary button's (rest, hover, pressed) fills: ink, stepping toward the accent under the pointer.
+/// It is never the money colour, so "click me" and "money in" stay apart. A user-chosen accent shades instead.
 pub fn primary_fills(t: &Tokens) -> (Color32, Color32, Color32) {
-    if t.ink_swap { (t.primary, t.text, hover_shade(t.text, !t.dark)) }
+    if t.stock_accent { (t.primary, tint(t.primary, t.accent, 0.45), tint(t.primary, t.accent, 0.7)) }
     else { (t.primary, hover_shade(t.primary, t.dark), hover_shade(hover_shade(t.primary, t.dark), t.dark)) }
 }
 
@@ -102,12 +170,9 @@ fn filled_button(ui: &mut egui::Ui, text: egui::RichText, fills: (Color32, Color
         w.active.weak_bg_fill = pressed;
         // The label takes the ink of the state's own fill: shading the fill toward (or away from) the
         // rest-state ink can drop a custom accent below 4.5:1 on hover, press or keyboard focus.
-        // Framer Remix labels are pure black or white (black on the blue, never white); a user-chosen
-        // accent keeps the softer derived ink.
-        let ink = |c: Color32| if t.ink_swap { pure_ink(c) } else { on(c) };
-        w.inactive.fg_stroke.color = ink(fill);
-        w.hovered.fg_stroke.color = ink(hover);
-        w.active.fg_stroke.color = ink(pressed);
+        w.inactive.fg_stroke.color = on(fill);
+        w.hovered.fg_stroke.color = on(hover);
+        w.active.fg_stroke.color = on(pressed);
         w.inactive.bg_stroke = Stroke::NONE;
         w.hovered.bg_stroke = Stroke::NONE;
         w.active.bg_stroke = Stroke::NONE;
@@ -117,22 +182,19 @@ fn filled_button(ui: &mut egui::Ui, text: egui::RichText, fills: (Color32, Color
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Framer Remix `highlight`: the lime marker (stock today colour).
-pub const HIGHLIGHT: Color32 = Color32::from_rgb(0xcb, 0xff, 0x00);
-
-/// Pure black or white, whichever reads better on `bg`.
-pub fn pure_ink(bg: Color32) -> Color32 {
-    if contrast(Color32::BLACK, bg) >= contrast(Color32::WHITE, bg) { Color32::BLACK } else { Color32::WHITE }
-}
-
 pub fn primary_button(ui: &mut egui::Ui, label: impl Into<String>, t: &Tokens) -> egui::Response {
     filled_button(ui, egui::RichText::new(label.into()).text_style(ts(SEMI)), primary_fills(t), t)
 }
 
-/// The destructive button's (rest, hover, pressed) fills: Framer Remix `danger` with white text in the
+/// The way back to the current month, in the colour that marks today on the calendar.
+pub fn today_button(ui: &mut egui::Ui, label: impl Into<String>, t: &Tokens) -> egui::Response {
+    filled_button(ui, egui::RichText::new(label.into()).text_style(ts(SEMI)), (t.today, hover_shade(t.today, t.dark), hover_shade(hover_shade(t.today, t.dark), t.dark)), t)
+}
+
+/// The destructive button's (rest, hover, pressed) fills: a deep red with white text in the
 /// stock palette, the user's negative colour otherwise.
 pub fn danger_fills(t: &Tokens) -> (Color32, Color32, Color32) {
-    let fill = if t.ink_swap { rgb(0xc62828) } else { t.negative };
+    let fill = if t.stock_accent { rgb(0xb3261e) } else { t.negative };
     (fill, hover_shade(fill, t.dark), hover_shade(hover_shade(fill, t.dark), t.dark))
 }
 
@@ -141,12 +203,12 @@ pub fn secondary_button(ui: &mut egui::Ui, label: impl Into<String>, t: &Tokens)
     // Disabled keeps readable text (muted, not faint) so a greyed "Save changes" is still legible.
     let color = if enabled { t.text } else { t.text_muted };
     let resp = ui.scope(|ui| {
-        // Per-state visuals (not `Button::fill`/`stroke`, which pin one look for every state). Framer Remix:
-        // a `raised` fill with a hairline that steps toward the ink on hover and press.
+        // Per-state visuals (not `Button::fill`/`stroke`, which pin one look for every state): paper
+        // with a hairline, both stepping toward the ink on hover and press.
         let w = &mut ui.style_mut().visuals.widgets;
-        w.inactive.weak_bg_fill = t.surface_hover;
-        w.hovered.weak_bg_fill = tint(t.surface_hover, t.text, 0.08);
-        w.active.weak_bg_fill = tint(t.surface_hover, t.text, 0.14);
+        w.inactive.weak_bg_fill = t.surface;
+        w.hovered.weak_bg_fill = tint(t.surface, t.text, 0.06);
+        w.active.weak_bg_fill = tint(t.surface, t.text, 0.12);
         w.inactive.bg_stroke = Stroke::new(1.0_f32, t.border);
         w.hovered.bg_stroke = Stroke::new(1.0_f32, t.border_strong);
         w.active.bg_stroke = Stroke::new(1.0_f32, t.border_strong);
@@ -260,16 +322,19 @@ pub struct Tokens {
     pub text: Color32,
     pub text_muted: Color32,
     pub text_faint: Color32,
-    /// Links, focus rings, selection and accent text (Framer Remix `link`).
+    /// Links, focus rings, selection and accent text.
     pub accent: Color32,
-    /// The primary button's resting fill (Framer Remix `primary`): the same electric blue in both themes.
+    /// The primary button's resting fill: the ink of the theme.
     pub primary: Color32,
-    /// The stock palette is in use for the accent, so the primary button takes black labels and the ink swap on hover.
-    pub ink_swap: bool,
-    /// Today's marker (Framer Remix `highlight`, the one lime mark) unless the user chose a today colour.
+    /// The accent is the stock one, not a colour from `.budgetrc`.
+    pub stock_accent: bool,
+    /// Today's marker, the lamp: the only amber on screen unless the user chose a today colour.
     pub today: Color32,
     pub positive: Color32,
+    /// Trouble: a balance below zero, an error, a deletion.
     pub negative: Color32,
+    /// Money out. Ink, because a bill is not an alarm; the user's negative colour when they chose one.
+    pub expense: Color32,
     pub disabled: Color32,
     pub paid: Color32,
     pub important: Color32,
@@ -277,9 +342,30 @@ pub struct Tokens {
     pub adjusted: Color32,
     /// Balance strips: (background, foreground).
     pub bal: (Color32, Color32),
+    /// The ordinary strip's colour comes from `.budgetrc`; the stock strip has no band of its own.
+    pub custom_balance: bool,
     pub max: (Color32, Color32),
     pub min: (Color32, Color32),
     pub low: (Color32, Color32),
+    pub tide: Tide,
+}
+
+/// The tide panel: a deep ground that carries the month's balances as water. Its colours are its own, so
+/// a custom window or cell colour cannot make its figures unreadable.
+#[derive(Clone)]
+pub struct Tide {
+    pub ground: Color32,
+    pub ink: Color32,
+    pub muted: Color32,
+    /// Water up to today, and the water still ahead.
+    pub water: Color32,
+    pub ahead: Color32,
+    pub crest: Color32,
+    /// Money in, and trouble, as text on the ground.
+    pub money_in: Color32,
+    pub trouble: Color32,
+    /// Water below zero.
+    pub aground: Color32,
 }
 
 /// A `.budgetrc` palette entry.
@@ -300,41 +386,49 @@ impl Tokens {
         Tokens {
             dark,
             //                         .budgetrc colour                    light      dark
-            // Framer Remix `bg`: pure white, or true black.
-            bg:            user(|c| c.bgColorWindow,                   0xffffff, 0x000000),
-            // Cards, dialogs and fields keep the `surface` and `raised` steps whatever the day-cell colours are.
-            surface:       tone(                                       0xf7f7f7, 0x1a1a1a),
-            surface_hover: tone(                                       0xededed, 0x242424),
-            weekend:       tone(                                       0xefefef, 0x141414),
+            // Mist: the page the month lies on.
+            bg:            user(|c| c.bgColorWindow,                   0xe6eef1, 0x06151e),
+            // Cards, dialogs and fields keep the paper steps whatever the day-cell colours are.
+            surface:       tone(                                       0xffffff, 0x102e3c),
+            surface_hover: tone(                                       0xeef4f6, 0x183c4c),
+            weekend:       tone(                                       0xf8fafb, 0x0d2733),
             // The original's field names are swapped against its labels (analysis/05 §1.5): `bgColorCell`
             // ("BKG cell past") paints days before today, `bgColorCellPast` ("BKG cell future") the rest.
-            past:          user(|c| c.bgColorCell,                     0xe6e6e6, 0x0d0d0d),
-            future:        user(|c| c.bgColorCellPast,                 0xf7f7f7, 0x1a1a1a),
+            // Days gone by sink toward the page; days ahead are bright.
+            past:          user(|c| c.bgColorCell,                     0xeff4f6, 0x0a1f2a),
+            future:        user(|c| c.bgColorCellPast,                 0xffffff, 0x102e3c),
             custom_cells:  customised(|c| c.bgColorCell) || customised(|c| c.bgColorCellPast),
-            other_month:   user(|c| c.bgColorCellOtherMonths,          0xfbfbfb, 0x060606),
-            border:        tone(                                       0xe0e0e0, 0x303030),
-            // `control-border`: outlines of fields and toggles, 3:1 on every ground.
-            border_strong: tone(                                       0x858585, 0x6e6e6e),
-            text:          user(|c| c.colorDescText,                   0x000000, 0xffffff),
-            text_muted:    tone(                                       0x666666, 0x999999),
-            text_faint:    tone(                                       0x6b6b6b, 0x8a8a8a),
-            // `link`: a darker cut of the blue in light so it reads as text.
-            accent:        user(|c| c.colorCurrentMonth,               0x0066cc, 0x0099ff),
-            primary:       user(|c| c.colorCurrentMonth,               0x0099ff, 0x0099ff),
-            ink_swap:      !customised(|c| c.colorCurrentMonth),
-            // `highlight`: the lime marker, always with black text on it.
-            today:         user(|c| c.colorCalendarToday,              0xcbff00, 0xcbff00),
-            positive:      user(|c| c.colorPositiveAmount,             0x15803d, 0x4cd963),
-            negative:      user(|c| c.colorNegativeAmount,             0xc62828, 0xff6b6b),
-            disabled:      user(|c| c.colorDisabledPayment,            0x6b6b6b, 0x8a8a8a),
-            paid:          user(|c| c.bgColorPaid,                     0x4cd963, 0x4cd963),
-            important:     user(|c| c.bgColorImportant,                0xffb224, 0xffb224),
-            adjusted:      tone(                                       0x6d28d9, 0xa78bfa),
-            bal:           strip(|c| c.bgColorBalance,         (0xededed, 0x333333), (0x262626, 0xd6d6d6)),
-            max:           strip(|c| c.bgColorMaxBalance,      (0xdcf7e3, 0x14632d), (0x0f3a1a, 0x7ff59a)),
-            // Neutral grey: the lowest day reads as information, not as the accent selection.
-            min:           strip(|c| c.bgColorMinBalance,      (0xe0e0e0, 0x333333), (0x2e2e2e, 0xe6e6e6)),
-            low:           strip(|c| c.bgColorBelowMinBalance, (0xfff1d6, 0x8a4b00), (0x4a3410, 0xffd27a)),
+            other_month:   user(|c| c.bgColorCellOtherMonths,          0xe9f0f3, 0x071822),
+            border:        tone(                                       0xd3dfe4, 0x1f4354),
+            // Outlines of fields and toggles, 3:1 on every ground.
+            border_strong: tone(                                       0x698592, 0x7396a5),
+            text:          user(|c| c.colorDescText,                   0x0b2f42, 0xe6f1f3),
+            text_muted:    tone(                                       0x46616f, 0xa3bcc6),
+            text_faint:    tone(                                       0x506a78, 0x95b0bb),
+            accent:        user(|c| c.colorCurrentMonth,               0x0b5a7d, 0x7cc7e8),
+            primary:       user(|c| c.colorCurrentMonth,               0x0b2f42, 0xe6f1f3),
+            stock_accent:  !customised(|c| c.colorCurrentMonth),
+            today:         user(|c| c.colorCalendarToday,              0xffb938, 0xffc45c),
+            positive:      user(|c| c.colorPositiveAmount,             0x0a6457, 0x5ad6bd),
+            negative:      user(|c| c.colorNegativeAmount,             0xb3261e, 0xff8c82),
+            expense:       if customised(|c| c.colorNegativeAmount) { rgb(c.colorNegativeAmount) } else { user(|c| c.colorDescText, 0x0b2f42, 0xe6f1f3) },
+            disabled:      user(|c| c.colorDisabledPayment,            0x506a78, 0x95b0bb),
+            paid:          user(|c| c.bgColorPaid,                     0x2fb8a2, 0x4bcdb6),
+            // Plum, not amber: amber is today.
+            important:     user(|c| c.bgColorImportant,                0xa62d74, 0xf59acb),
+            adjusted:      tone(                                       0x3b5fb5, 0xa9bdff),
+            bal:           strip(|c| c.bgColorBalance,         (0xe3ecef, 0x2a3f4a), (0x163543, 0xd3e0e5)),
+            custom_balance: customised(|c| c.bgColorBalance),
+            max:           strip(|c| c.bgColorMaxBalance,      (0xd6f0ea, 0x0a564b), (0x0f4540, 0x8fe8d4)),
+            // Neutral slate: the lowest day reads as information, not as the accent selection.
+            min:           strip(|c| c.bgColorMinBalance,      (0xdbe6eb, 0x2a3f4a), (0x283f4a, 0xd3e0e5)),
+            // Below the user's minimum is trouble, so it is red.
+            low:           strip(|c| c.bgColorBelowMinBalance, (0xfbe1de, 0x8f1d16), (0x5a2320, 0xffc2bb)),
+            tide: Tide {
+                ground:   tone(0x0b2f42, 0x0f3547), ink:      tone(0xffffff, 0xf2f9fa), muted: tone(0xa9c6d0, 0xa9c6d0),
+                water:    tone(0x1b7f7a, 0x1d7773), ahead:    tone(0x14555f, 0x165259), crest: tone(0x6fe3cc, 0x6fe3cc),
+                money_in: tone(0x7fe3ce, 0x7fe3ce), trouble:  tone(0xff9c92, 0xff9c92), aground: tone(0x9c3a35, 0x9c3a35),
+            },
         }
     }
 
@@ -343,11 +437,10 @@ impl Tokens {
     }
 }
 
-/// Segoe UI (regular / semibold / bold) when present, else egui's bundled fonts; Phosphor icons as fallback everywhere.
-/// The Windows fonts the app uses, in priority order: the two Segoe UI faces, then fallbacks for CJK,
-/// symbols and emoji so user-entered names never render as empty boxes. Each is optional.
-const SYSTEM_FONTS: [(&str, &str); 7] = [
-    ("ui", "segoeui.ttf"), ("ui-semi", "seguisb.ttf"),
+/// The Windows fonts behind the app's own, in priority order: Segoe UI for Greek, Cyrillic and other scripts
+/// Archivo lacks, then CJK, symbols and emoji, so user-entered names never render as empty boxes. Each is optional.
+const SYSTEM_FONTS: [(&str, &str); 6] = [
+    ("fallback-segoe", "segoeui.ttf"),
     ("fallback-0", "msyh.ttc"), ("fallback-1", "YuGothR.ttc"), ("fallback-2", "malgun.ttf"),
     ("fallback-3", "seguisym.ttf"), ("fallback-4", "seguiemj.ttf"),
 ];
@@ -366,24 +459,28 @@ fn system_fonts() -> &'static [(&'static str, &'static [u8])] {
     })
 }
 
-/// Segoe UI is the Windows entry in the Framer Remix body stack. Inter, its first choice, sets figures too wide
-/// for the calendar's amount column at the smallest window size, and most PCs do not have it.
+/// The app's own typeface: Archivo at three fixed cuts (see `assets/fonts/NOTICE.txt`). The two text cuts are
+/// slightly narrow, so names and amounts share a calendar cell; the wide one sets the month and the balances.
+/// All figures have one width, so columns of money line up. Names in other scripts fall back to Windows fonts.
+const APP_FONTS: [(&str, &[u8]); 3] = [
+    ("ui", include_bytes!("../assets/fonts/Archivo-Text.ttf")),
+    ("ui-semi", include_bytes!("../assets/fonts/Archivo-TextSemi.ttf")),
+    ("ui-wide", include_bytes!("../assets/fonts/Archivo-Wide.ttf")),
+];
+
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     let mut base: Vec<String> = fonts.families[&FontFamily::Proportional].clone();
-    let (mut regular, mut semi) = (false, false);
     for (key, bytes) in system_fonts() {
         fonts.font_data.insert((*key).into(), Arc::new(FontData::from_static(bytes)));
-        match *key { "ui" => regular = true, "ui-semi" => semi = true, fallback => base.push(fallback.into()) }
+        base.push((*key).into());
     }
-    let family = |first: Option<&str>| -> Vec<String> {
-        let mut v = base.clone();
-        if let Some(f) = first { v.insert(0, f.into()); }
-        v
-    };
-    fonts.families.insert(FontFamily::Proportional, family(regular.then_some("ui")));
-    fonts.families.insert(FontFamily::Name("semi".into()), family(semi.then_some("ui-semi").or(regular.then_some("ui"))));
+    for (key, bytes) in APP_FONTS { fonts.font_data.insert(key.into(), Arc::new(FontData::from_static(bytes))); }
+    let family = |first: &str| -> Vec<String> { std::iter::once(first.to_string()).chain(base.iter().cloned()).collect() };
+    fonts.families.insert(FontFamily::Proportional, family("ui"));
+    fonts.families.insert(FontFamily::Name("semi".into()), family("ui-semi"));
+    fonts.families.insert(FontFamily::Name(WIDE.into()), family("ui-wide"));
     ctx.set_fonts(fonts);
 }
 
@@ -396,9 +493,9 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
             (TextStyle::Small, FontId::new(12.0, prop.clone())),
             (TextStyle::Body, FontId::new(14.0, prop.clone())),
             (TextStyle::Button, FontId::new(14.0, prop.clone())),
-            (TextStyle::Heading, FontId::new(24.0, semi.clone())),
+            (TextStyle::Heading, wide(20.0)),
             (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
-            (ts(TITLE), FontId::new(24.0, semi.clone())),
+            (ts(TITLE), wide(20.0)),
             (ts(SECTION), FontId::new(15.0, semi.clone())),
             (ts(CAPTION), FontId::new(12.0, prop.clone())),
             (ts(DAY), FontId::new(14.0, semi.clone())),
@@ -486,7 +583,7 @@ mod tests {
         let pair = |p: (Color32, Color32)| format!("{}/{}", h(p.0), h(p.1));
         [h(t.bg), h(t.surface), h(t.surface_hover), h(t.weekend), h(t.past), h(t.future), h(t.other_month), h(t.border), h(t.border_strong),
             h(t.text), h(t.text_muted), h(t.text_faint), h(t.accent), h(t.today), h(t.positive), h(t.negative), h(t.disabled),
-            h(t.paid), h(t.important), h(t.adjusted), pair(t.bal), pair(t.max), pair(t.min), pair(t.low)].join(" ")
+            h(t.paid), h(t.important), h(t.adjusted), pair(t.bal), pair(t.max), pair(t.min), pair(t.low), h(t.expense)].join(" ")
     }
 
     /// Every role keeps its exact value: the stock palettes map to the modern tones, and customised
@@ -502,44 +599,59 @@ mod tests {
             ..Colors::theme(Theme::Light)
         };
         let dark_stock = Colors::theme(Theme::Dark);
-        // Framer Remix tones for the stock palettes.
-        let light = "ffffff f7f7f7 ededed efefef e6e6e6 f7f7f7 fbfbfb e0e0e0 858585 000000 666666 6b6b6b 0066cc cbff00 15803d c62828 \
-            6b6b6b 4cd963 ffb224 6d28d9 ededed/333333 dcf7e3/14632d e0e0e0/333333 fff1d6/8a4b00";
+        // Tideline tones for the stock palettes.
+        let light = "e6eef1 ffffff eef4f6 f8fafb eff4f6 ffffff e9f0f3 d3dfe4 698592 0b2f42 46616f 506a78 0b5a7d ffb938 0a6457 b3261e \
+            506a78 2fb8a2 a62d74 3b5fb5 e3ecef/2a3f4a d6f0ea/0a564b dbe6eb/2a3f4a fbe1de/8f1d16 0b2f42";
         let cases = [
             (&stock, false, light),
-            (&stock, true, "000000 1a1a1a 242424 141414 0d0d0d 1a1a1a 060606 303030 6e6e6e ffffff 999999 8a8a8a 0099ff cbff00 4cd963 \
-                ff6b6b 8a8a8a 4cd963 ffb224 a78bfa 262626/d6d6d6 0f3a1a/7ff59a 2e2e2e/e6e6e6 4a3410/ffd27a"),
+            (&stock, true, "06151e 102e3c 183c4c 0d2733 0a1f2a 102e3c 071822 1f4354 7396a5 e6f1f3 a3bcc6 95b0bb 7cc7e8 ffc45c 5ad6bd \
+                ff8c82 95b0bb 4bcdb6 f59acb a9bdff 163543/d3e0e5 0f4540/8fe8d4 283f4a/d3e0e5 5a2320/ffc2bb e6f1f3"),
             // The stock dark palette counts as stock in the light theme too.
             (&dark_stock, false, light),
-            (&custom, false, "101112 f7f7f7 ededed efefef 202122 303132 404142 e0e0e0 858585 505152 666666 6b6b6b 606162 707172 808182 \
-                909192 a0a1a2 b0b1b2 c0c1c2 6d28d9 d0d1d2/172033 e0e1e2/172033 f0f1f2/172033 0a0b0c/ffffff"),
-            (&custom, true, "101112 1a1a1a 242424 141414 202122 303132 404142 303030 6e6e6e 505152 999999 8a8a8a 606162 707172 808182 \
-                909192 a0a1a2 b0b1b2 c0c1c2 a78bfa d0d1d2/172033 e0e1e2/172033 f0f1f2/172033 0a0b0c/ffffff"),
+            (&custom, false, "101112 ffffff eef4f6 f8fafb 202122 303132 404142 d3dfe4 698592 505152 46616f 506a78 606162 707172 808182 \
+                909192 a0a1a2 b0b1b2 c0c1c2 3b5fb5 d0d1d2/172033 e0e1e2/172033 f0f1f2/172033 0a0b0c/ffffff 909192"),
+            (&custom, true, "101112 102e3c 183c4c 0d2733 202122 303132 404142 1f4354 7396a5 505152 a3bcc6 95b0bb 606162 707172 808182 \
+                909192 a0a1a2 b0b1b2 c0c1c2 a9bdff d0d1d2/172033 e0e1e2/172033 f0f1f2/172033 0a0b0c/ffffff 909192"),
         ];
         for (colors, dark, expected) in cases {
             assert_eq!(dump(&Tokens::new(colors, dark)), expected, "dark={dark}");
         }
-        // The primary button: the electric blue in both themes, with the ink swap only for the stock accent.
+        // The primary button: the ink of the theme, or the accent the user chose.
         for dark in [false, true] {
             let t = Tokens::new(&stock, dark);
-            assert_eq!((t.primary, t.ink_swap), (rgb(0x0099ff), true));
+            assert_eq!((t.primary, t.stock_accent), (t.text, true));
             let c = Tokens::new(&custom, dark);
-            assert_eq!((c.primary, c.ink_swap), (rgb(0x606162), false));
+            assert_eq!((c.primary, c.stock_accent), (rgb(0x606162), false));
         }
     }
 
-    /// Framer Remix: black on blue at rest, the ink swap on hover (white in dark, black in light), and black on lime.
+    /// The three meanings the look rests on: amber is today and nothing else, red is trouble and never an
+    /// ordinary bill, and the money colour is never a button.
     #[test]
-    fn primary_button_is_black_on_blue_and_swaps_to_ink_on_hover() {
+    fn amber_red_and_green_each_keep_one_meaning() {
+        // Hue in degrees and saturation, from the sRGB channels a reader sees.
+        let hue = |c: Color32| {
+            let [r, g, b] = [c.r(), c.g(), c.b()].map(f32::from);
+            let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+            let spread = (high - low).max(1.0);
+            let sixth = if high == r { ((g - b) / spread).rem_euclid(6.0) } else if high == g { (b - r) / spread + 2.0 } else { (r - g) / spread + 4.0 };
+            (sixth * 60.0, (high - low) / high.max(1.0))
+        };
+        let amber = |c: Color32| { let (h, s) = hue(c); s > 0.35 && (28.0..60.0).contains(&h) };
+        let red = |c: Color32| { let (h, s) = hue(c); s > 0.35 && !(15.0..345.0).contains(&h) };
         for dark in [false, true] {
             let t = Tokens::new(&budget_core::config::BudgetConfig::default().colors, dark);
-            let (rest, hover, _) = primary_fills(&t);
-            assert_eq!(rest, rgb(0x0099ff));
-            assert_eq!(pure_ink(rest), Color32::BLACK, "never white on blue");
-            assert_eq!(hover, t.text, "hover takes the ink");
-            assert_eq!(pure_ink(hover), t.bg, "the hovered label is the page colour");
-            assert_eq!(pure_ink(HIGHLIGHT), Color32::BLACK);
+            assert!(amber(t.today) && red(t.negative) && !(15.0..345.0).contains(&hue(t.low.1).0));
+            for (name, c) in [("text", t.text), ("accent", t.accent), ("primary", t.primary), ("positive", t.positive), ("expense", t.expense), ("paid", t.paid),
+                ("important", t.important), ("adjusted", t.adjusted), ("highest", t.max.0), ("lowest", t.min.0), ("low", t.low.0), ("water", t.tide.water)] {
+                assert!(!amber(c), "{name} is amber in the {} theme", if dark { "dark" } else { "light" });
+                assert!(name == "low" || !red(c), "{name} is red in the {} theme", if dark { "dark" } else { "light" });
+            }
+            assert_ne!(t.primary, t.positive);
         }
+        // A negative colour the user chose colours their bills, as it always has.
+        let custom = Colors { colorNegativeAmount: 0x8844aa, ..Colors::theme(Theme::Light) };
+        assert_eq!(Tokens::new(&custom, false).expense, rgb(0x8844aa));
     }
 
     /// Round 5: the day-cell colours colour the cells only. "BKG cell past" paints days before today,

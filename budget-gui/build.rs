@@ -228,14 +228,14 @@ fn source_inputs(root: &Path) -> io::Result<Vec<PathBuf>> {
     .collect::<Vec<_>>();
     for (directory, extensions) in [
         ("budget-gui/src", &["rs"][..]),
-        ("budget-gui/assets", &["ico", "png", "svg"][..]),
+        ("budget-gui/assets", &["ico", "png", "svg", "ttf", "txt"][..]),
         ("budget-core/src", &["rs"][..]),
         ("budget-core/tests", &["rs"][..]),
         ("budget-engine/src", &["rs"][..]),
         ("budget-engine/tests", &["mjs"][..]),
         (
             "budget-mobile/public",
-            &["mjs", "js", "html", "css", "webmanifest", "png", "wasm"][..],
+            &["mjs", "js", "html", "css", "webmanifest", "png", "wasm", "woff2", "txt"][..],
         ),
         ("budget-mobile/server", &["mjs"][..]),
         ("budget-mobile/tests", &["mjs"][..]),
@@ -645,6 +645,9 @@ mod tests {
         let fixture = Fixture::new();
         fixture.write("budget-core/tests/new_contract.rs", b"test source");
         fixture.write("budget-gui/assets/new/icon.svg", b"asset");
+        fixture.write("budget-gui/assets/fonts/Text.ttf", b"\0font");
+        fixture.write("budget-gui/assets/fonts/OFL.txt", b"font licence");
+        fixture.write("budget-mobile/public/Text.woff2", b"\0web font");
         fixture.write("installer/budget.nsi", b"installer script");
         fixture.write("installer/build-installer.ps1", b"installer wrapper");
         fixture.write("installer/art/wizard.bmp", b"installer artwork");
@@ -711,6 +714,9 @@ mod tests {
             "budget-core/tests/new_contract.rs",
             "budget-gui/assets/icon.png",
             "budget-gui/assets/new/icon.svg",
+            "budget-gui/assets/fonts/Text.ttf",
+            "budget-gui/assets/fonts/OFL.txt",
+            "budget-mobile/public/Text.woff2",
             "vendor/webbrowser/Cargo.toml",
             "vendor/webbrowser/src/lib.rs",
             "installer/budget.nsi",
@@ -724,7 +730,7 @@ mod tests {
         }
         assert_eq!(
             paths.len(),
-            44,
+            47,
             "unexpected generated or local input: {paths:?}"
         );
         assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));

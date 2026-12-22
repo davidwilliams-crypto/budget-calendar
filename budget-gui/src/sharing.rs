@@ -1890,7 +1890,7 @@ mod tests {
                     app.sharing.server = raw.into();
                 }
                 let label = match state {
-                    0 => "Open mobile app · invitations, members and history",
+                    0 => "Open the phone app for invitations, members and history",
                     1 => "Open mobile app to set up an account or accept an invitation",
                     _ => "Open mobile app for account setup / invitation",
                 };

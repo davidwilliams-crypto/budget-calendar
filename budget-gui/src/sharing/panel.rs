@@ -76,7 +76,7 @@ fn discard_question(ui: &mut egui::Ui, count: usize, consequence: &str, t: &them
 fn shared_field(ui: &mut egui::Ui, label: &str, value: &mut String, secret: bool) -> bool {
     let caption = ui.label(label);
     let response = ui.add(
-        egui::TextEdit::singleline(value)
+        theme::input(egui::TextEdit::singleline(value))
             .password(secret)
             .desired_width(ui.available_width()),
     );
@@ -118,7 +118,7 @@ impl App {
         let content_size = (outer_size - frame.total_margin().sum()).max(Vec2::splat(1.0));
         let id = egui::Id::new("shared-budget");
         egui::Modal::new(id)
-            .area(egui::Modal::default_area(id).default_size(outer_size).constrain_to(bounds))
+            .area(egui::Modal::default_area(id).default_size(outer_size))
             .frame(frame)
             .show(ctx, |ui| {
                 // An Area supplies the previous frame's size to its contents. Set both dimensions
@@ -131,15 +131,18 @@ impl App {
                     .color(t.text_muted)).truncate())
                     .on_hover_text("Use your passcode to unlock. Save your recovery key for emergencies.");
                 let status = self.sharing.status(self.dirty).unwrap_or_else(|| "Sign in or open a saved household.".into());
-                let status = if busy { format!("Connecting… · {status}") } else { status };
+                let status = if busy { format!("Connecting… {status}") } else { status };
                 // A static status has no animation repaint loop and always occupies the same row.
                 if let Some(message) = self.sharing.error.as_deref().or(self.sharing.sync_error.as_deref()) {
                     let link = ui.add_sized([content_size.x, 24.0], egui::Label::new(
-                        egui::RichText::new(format!("Details  ·  {message}")).color(t.negative).underline()).truncate().sense(egui::Sense::click()))
+                        egui::RichText::new(format!("Details: {message}")).color(t.negative).underline()).truncate().halign(egui::Align::Min).sense(egui::Sense::click()))
                         .on_hover_text(message);
                     if link.clicked() { ui.data_mut(|d| d.insert_temp(id.with("show-error"), true)); }
                 } else {
-                    ui.add_sized([content_size.x, 24.0], egui::Label::new(&status).truncate()).on_hover_text(&status);
+                    ui.allocate_ui_with_layout(Vec2::new(content_size.x, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_size(Vec2::new(content_size.x, 24.0));
+                        ui.add(egui::Label::new(&status).truncate()).on_hover_text(&status);
+                    });
                 }
 
                 let body_height = (ui.available_height() - 58.0).max(1.0);
@@ -150,10 +153,10 @@ impl App {
                     .max_height(body_height).show(ui, |ui| {
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                         if let Some(doc) = &self.sharing.document {
-                            ui.label(egui::RichText::new(format!("{} · revision {} · {}", doc.working.name, doc.revision, doc.role))
+                            ui.label(egui::RichText::new(format!("{} (revision {}, you are {})", doc.working.name, doc.revision, if doc.role == "owner" { "the owner" } else { "a member" }))
                                 .text_style(ts(SEMI)));
                             ui.label(format!("Household time zone: {}", doc.working.time_zone));
-                            ui.label(format!("Sync account · {} on {}", doc.connection.user.username, doc.connection.server));
+                            ui.label(format!("Sync account: {} on {}", doc.connection.user.username, doc.connection.server));
                             if ui.button("Copy recovery key").on_hover_text("Copy this household's emergency backup key. Keep it private.").clicked() {
                                 command = Some("copy-key");
                             }
@@ -166,7 +169,7 @@ impl App {
                             if ui.add_enabled(!busy, Button::new("Sync now")).clicked() { command = Some("sync"); }
                             if doc.conflict.is_none() && ui.button("Export a copy…").clicked() { command = Some("export"); }
                             if let Ok(server) = client::normalize_server(&doc.connection.server) {
-                                ui.hyperlink_to("Open mobile app · invitations, members and history", server);
+                                ui.hyperlink_to("Open the phone app for invitations, members and history", server);
                             }
                             if let Some(remote) = &doc.conflict {
                                 ui.separator(); ui.heading("Review both versions");
@@ -178,7 +181,7 @@ impl App {
                                 if let Some(preview) = &mut self.sharing.preview {
                                     match &preview.snapshot {
                                         Ok(snapshot) => {
-                                            ui.label(format!("Current shared: {} payments · {} · {}", snapshot.payments.len(), remote.updated_at, remote.summary));
+                                            ui.label(format!("Current shared: {} payments, {}, {}", snapshot.payments.len(), remote.updated_at, remote.summary));
                                             egui::CollapsingHeader::new("Compare complete contents").show(ui, |ui| {
                                                 if let Some(rows) = preview.complete(&doc.working) {
                                                     ui.label(egui::RichText::new("Long lines continue on the next row.").color(t.text_muted));
@@ -298,7 +301,7 @@ impl App {
                                             let field = ui.add(egui::TextEdit::multiline(&mut key).desired_rows(2).desired_width(ui.available_width()));
                                             accessible_name(ui.ctx(), &field, "Recovery key, read only");
                                             if ui.button("Copy recovery key").clicked() { ui.ctx().copy_text(self.sharing.creation_key.clone()); }
-                                            ui.checkbox(&mut self.sharing.saved_key, "I saved the recovery key");
+                                            theme::checkbox(ui, true, &mut self.sharing.saved_key, "I saved the recovery key");
                                             let valid = budget_core::passcode::check_passcode(self.sharing.passcode_a.trim());
                                             let matches = self.sharing.passcode_a.trim() == self.sharing.passcode_b.trim();
                                             let name_problem = self.sharing.name_problem();
@@ -363,7 +366,7 @@ impl App {
     ) {
         for budget in &self.sharing.budgets {
             let label = format!(
-                "Open {} · revision {}",
+                "Open {} (revision {})",
                 budget["name"].as_str().unwrap_or("Household"),
                 budget["revision"]
             );
@@ -401,7 +404,7 @@ impl App {
         let mut command = None;
         let mut enter = false;
         egui::Modal::new(id)
-            .area(egui::Modal::default_area(id).default_size(size).constrain_to(bounds))
+            .area(egui::Modal::default_area(id).default_size(size))
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(inner.x);
@@ -423,9 +426,7 @@ impl App {
                             shared_field(ui, label, &mut self.sharing.current_secret, true);
                         }
                         if action == PrivateAction::Export
-                            && ui
-                                .checkbox(&mut self.sharing.protect_export, "Protect with a file password")
-                                .changed()
+                            && theme::checkbox(ui, true, &mut self.sharing.protect_export, "Protect with a file password").changed()
                         {
                             self.sharing.passcode_a.zeroize();
                             self.sharing.passcode_b.zeroize();
@@ -914,7 +915,7 @@ mod tests {
             let label = if creation {
                 "Share current budget (upload encrypted copy)"
             } else {
-                "Open Household 49 · revision 1"
+                "Open Household 49 (revision 1)"
             };
             let output = scroll_to(&ctx, &mut app, size, label);
             assert_eq!(visible_text(&output, "Close"), Some(close));

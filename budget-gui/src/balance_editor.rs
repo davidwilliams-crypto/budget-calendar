@@ -58,15 +58,15 @@ impl BalanceEditor {
             });
             ui.label(RichText::new("Sets the closing balance for this date and updates following balances until the next balance adjustment.").color(t.text_muted));
             ui.add_space(2.0);
-            egui::Frame::new().fill(t.bg).corner_radius(8).inner_margin(16).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let label = ui.label(RichText::new("Closing balance").strong().color(t.text));
-                let mut output = TextEdit::singleline(&mut self.amount)
+                let mut output = theme::input(TextEdit::singleline(&mut self.amount))
                     .id_salt("balance_amount")
                     .desired_width(f32::INFINITY)
                     .font(egui::TextStyle::Heading)
                     .horizontal_align(egui::Align::RIGHT)
-                    .hint_text("0.00")
+                    .hint_text(theme::hint(t, "0.00"))
                     .show(ui);
                 output.response = output.response.labelled_by(label.id);
                 enter = crate::editor::submitted(ui, &output.response);
@@ -91,22 +91,11 @@ impl BalanceEditor {
             }
             ui.add_space(4.0);
             ui.separator();
-            ui.horizontal(|ui| {
-                if theme::secondary_button(ui, "Cancel", t).clicked() { action = BalanceAction::Cancel; }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::primary_button(ui, "Apply balance", t).clicked() { action = self.apply(); }
-                });
-            });
-            if self.adjusted {
-                ui.add_space(2.0);
-                let remove = ui.add(egui::Button::new(RichText::new("Remove adjustment").color(t.negative))
-                    .fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::NONE))
-                    .on_hover_text("Use the balance calculated from earlier dates again.");
-                crate::theme::focus_ring(ui, &remove, t);
-                if remove.clicked() {
-                    action = BalanceAction::Remove;
-                }
-            }
+            // Removing the adjustment goes back to the balance calculated from earlier dates.
+            let (applied, cancelled, removed) = crate::editor::dialog_footer(ui, "Apply balance", self.adjusted.then_some("Remove adjustment"), t);
+            if applied { action = self.apply(); }
+            if cancelled { action = BalanceAction::Cancel; }
+            if removed { action = BalanceAction::Remove; }
         });
         if enter && matches!(action, BalanceAction::None) { action = self.apply(); }
         action
