@@ -56,9 +56,12 @@ pub fn checkbox(ui: &mut egui::Ui, enabled: bool, checked: &mut bool, label: &st
     ui.scope(|ui| {
         let visuals = &mut ui.style_mut().visuals;
         let ink = visuals.widgets.inactive.fg_stroke.color;
+        // A menu takes the outline off its buttons, which would leave an empty box invisible.
+        let edge = Stroke::new(1.0_f32, tint(visuals.panel_fill, ink, 0.6));
         let w = &mut visuals.widgets;
         for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active] {
             state.corner_radius = CornerRadius::same(4);
+            state.bg_stroke = edge;
             if *checked { (state.bg_fill, state.bg_stroke, state.fg_stroke) = (ink, Stroke::new(1.0_f32, ink), Stroke::new(2.0_f32, on(ink))); }
         }
         ui.add_enabled(enabled, egui::Checkbox::new(checked, egui::RichText::new(label).color(ink)))
@@ -83,6 +86,19 @@ pub fn segment(ui: &mut egui::Ui, t: &Tokens, ground: Color32, size: Vec2, label
     if response.has_focus() { ui.painter().rect_stroke(rect.expand(1.0), 8, Stroke::new(2.0_f32, t.accent), StrokeKind::Outside); }
     let ink = if !enabled { t.text_muted.gamma_multiply(0.6) } else { legible(if selected || hovered { t.text } else { t.text_muted }, fill) };
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, ts(SEMI).resolve(ui.style()), ink);
+    response
+}
+
+/// A day or month in a picker: plain until pointed at, filled when it is the chosen one, amber when it is now.
+pub fn pick_cell(ui: &mut egui::Ui, t: &Tokens, size: Vec2, label: &str, name: &str, selected: bool, now: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
+    let fill = if selected { primary_fills(t).0 } else if now { t.today } else if response.hovered() { t.surface_hover } else { t.surface };
+    if fill != t.surface { ui.painter().rect_filled(rect, RADIUS_BUTTON, fill); }
+    focus_ring(ui, &response, t);
+    let font = if selected || now { ts(SEMI) } else { egui::TextStyle::Body };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font.resolve(ui.style()), if selected { on(fill) } else { legible(t.text, fill) });
     response
 }
 
@@ -680,6 +696,36 @@ mod tests {
         // stock behaviour is unchanged: soft ink on light fills, white on dark ones
         assert_eq!(on(rgb(0xf3f4f6)), rgb(0x172033));
         assert_eq!(on(rgb(0x2563eb)), Color32::WHITE);
+    }
+
+    /// egui's menu style takes the outline off every button, and an empty box with it.
+    #[test]
+    fn an_empty_checkbox_keeps_a_visible_outline_in_a_menu_and_picker_days_stay_readable() {
+        for dark in [false, true] {
+            let t = Tokens::new(&budget_core::config::BudgetConfig::default().colors, dark);
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            apply(&ctx, &t);
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::containers::menu::menu_style(ui.style_mut());
+                    checkbox(ui, true, &mut false, "Empty");
+                    for (day, selected, now) in [("11", false, false), ("12", true, false), ("13", false, true), ("14", true, true)] {
+                        pick_cell(ui, &t, Vec2::new(36.0, 32.0), day, day, selected, now);
+                    }
+                });
+            });
+            let outlined = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.rect.width() < 24.0 && r.stroke.width > 0.0 && contrast(r.stroke.color, t.surface) >= 3.0));
+            assert!(outlined, "the empty box shows, dark {dark}");
+            for (day, fill) in [("11", t.surface), ("12", primary_fills(&t).0), ("13", t.today), ("14", primary_fills(&t).0)] {
+                let ink = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == day => Some(text.galley.job.sections[0].format.color),
+                    _ => None,
+                }).expect("the day is painted");
+                assert!(contrast(ink, fill) >= AA_TEXT, "day {day}, dark {dark}: {ink:?} on {fill:?}");
+            }
+        }
     }
 
     /// Round 9: the primary and danger buttons must PAINT their label in the ink of their fill, at rest and

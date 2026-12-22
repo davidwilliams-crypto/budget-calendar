@@ -125,6 +125,12 @@ In the payment, transaction and balance dialogs Enter in a single-line field app
 
 ## Phone app
 
+Today opens on the tide panel: today's closing balance, then the water from a week ago to 30 days ahead with an amber lamp on today, and a button that opens the lowest day. Drawing a finger along the water, or pointing at it, shows that day's balance in the large figure; letting go returns to today. The drawing is hidden from screen readers, which get the same figures from the text, the button and the calendar. The water rises once when the app opens, unless the phone asks for reduced motion. Nothing else moves by itself.
+
+In the calendar each week is one band with that month's water behind it (`tideWeeks` in `budget-mobile/public/tide.mjs`). Days that close below zero are tinted red, today's number sits in amber, the selected day is filled, and a green dot marks a day with money in. **Coming up** shows what is left at the end of each day.
+
+`budget-mobile/public/styles.css` holds the same colours as `budget-gui/src/theme.rs`; change both together. The page's policy allows no inline styles, so the water uses SVG attributes. A new kind of file in `budget-mobile/public` has to be added to the service's type list, `sw.js`, the stamping and packaging scripts, the Dockerfile and `.dockerignore`; `scripts/tests/package-mobile.Tests.ps1` checks the last two.
+
 The phone app follows the phone's own light or dark setting; `budget-mobile/tests/client-appearance.browser.mjs` measures the text contrast of every main screen in both. If the service is reachable but failing, the budget saved on the phone still opens and the message says what the service answered.
 
 ## Keeping a shared budget current

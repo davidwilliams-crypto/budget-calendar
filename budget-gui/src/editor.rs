@@ -837,21 +837,26 @@ fn date_field(ui: &mut egui::Ui, label: &str, id: &str, value: &mut String, pick
 /// `today` is the app's date, which is the household's for a shared budget (and `--today` when given):
 /// the Today button must agree with the calendar's today marker, not with this computer's clock.
 fn date_picker(ui: &mut egui::Ui, picker: &mut DatePicker, selected: &str, today: i32, t: &Tokens) -> Option<i32> {
-    ui.set_width(266.0);
-    ui.spacing_mut().item_spacing = egui::vec2(4.0, 5.0);
+    // Seven columns of one width, with the arrows over the first and the last.
+    let cell_size = egui::vec2(36.0, 32.0);
+    ui.set_width(7.0 * cell_size.x + 6.0 * 2.0);
+    ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
     let mut chosen = None;
     ui.horizontal(|ui| {
-        if ui.add_enabled(picker.month.ym() > Cal::from_int(DATE_MIN).ym(), egui::Button::new("‹")).on_hover_text("Previous month").clicked() {
-            picker.shift_month(-1);
-        }
-        ui.add_sized([190.0, 34.0], egui::Label::new(RichText::new(format!("{} {}", crate::names::MONTHS_LONG[picker.month.month() as usize], picker.month.year())).strong()));
-        if ui.add_enabled(picker.month.ym() < Cal::from_int(DATE_MAX).ym(), egui::Button::new("›")).on_hover_text("Next month").clicked() {
-            picker.shift_month(1);
-        }
+        let arrow = |ui: &mut egui::Ui, icon: &str, name: &str, enabled: bool| {
+            let button = ui.add_enabled_ui(enabled, |ui| theme::quiet_button(ui, egui::Button::new(icon).min_size(cell_size))).inner;
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+            button.on_hover_text(name).clicked()
+        };
+        if arrow(ui, ph::CARET_LEFT, "Previous month", picker.month.ym() > Cal::from_int(DATE_MIN).ym()) { picker.shift_month(-1); }
+        let title = format!("{} {}", crate::names::MONTHS_LONG[picker.month.month() as usize], picker.month.year());
+        let width = ui.available_width() - cell_size.x - ui.spacing().item_spacing.x;
+        ui.add_sized([width, cell_size.y], egui::Label::new(RichText::new(title).font(theme::wide(15.0))));
+        if arrow(ui, ph::CARET_RIGHT, "Next month", picker.month.ym() < Cal::from_int(DATE_MAX).ym()) { picker.shift_month(1); }
     });
-    Grid::new("date_picker_grid").spacing([4.0, 4.0]).show(ui, |ui| {
+    Grid::new("date_picker_grid").min_col_width(cell_size.x).spacing([2.0, 2.0]).show(ui, |ui| {
         for day in picker.headers() {
-            ui.add_sized([34.0, 24.0], egui::Label::new(RichText::new(day).color(t.text_muted)));
+            ui.add_sized([cell_size.x, 24.0], egui::Label::new(RichText::new(day).color(t.text_muted)));
         }
         ui.end_row();
         let offset = picker.leading_blanks();
@@ -859,9 +864,9 @@ fn date_picker(ui: &mut egui::Ui, picker: &mut DatePicker, selected: &str, today
             let day = cell - offset + 1;
             if let Some(date) = picker.choose(day) {
                 let selected = parse_iso_date(selected).ok() == Some(date);
-                if ui.add_sized([34.0, 32.0], egui::Button::new(day.to_string()).selected(selected))
+                if theme::pick_cell(ui, t, cell_size, &day.to_string(), &sdate(date), selected, date == today)
                     .on_hover_text(sdate(date)).clicked() { chosen = Some(date); }
-            } else { ui.allocate_space(egui::vec2(34.0, 32.0)); }
+            } else { ui.allocate_space(cell_size); }
             if cell % 7 == 6 { ui.end_row(); }
         }
     });

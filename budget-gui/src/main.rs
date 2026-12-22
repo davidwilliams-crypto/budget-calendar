@@ -1388,9 +1388,10 @@ impl App {
                     note_text_focus(ui.ctx(), &r);
                 });
                 if year != self.cur.year() { self.go((year - self.cur.year()) * 12); }
-                egui::Grid::new("month_picker").num_columns(3).show(ui, |ui| {
+                egui::Grid::new("month_picker").num_columns(3).spacing([2.0, 2.0]).show(ui, |ui| {
                     for (month, label) in MONTHS.iter().enumerate() {
-                        if ui.selectable_label(month as i32 == self.cur.month(), *label).clicked() {
+                        let now = self.today / 100 == year * 100 + month as i32 + 1;
+                        if theme::pick_cell(ui, &self.t, Vec2::new(60.0, 34.0), label, MONTHS_LONG[month], month as i32 == self.cur.month(), now).clicked() {
                             self.go(month as i32 - self.cur.month()); ui.close();
                         }
                         if month % 3 == 2 { ui.end_row(); }
@@ -1486,13 +1487,13 @@ impl App {
         let (panel, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
         tide::ground(ui, panel, t);
         let figures_h = if slim { height } else { 60.0 };
-        if let Some(month) = tide::Month::new(v, self.today) {
-            let zone = if slim { egui::Rect::from_min_max(egui::pos2(panel.min.x, panel.min.y + 6.0), panel.max) }
-                else { egui::Rect::from_min_max(egui::pos2(panel.min.x, panel.min.y + figures_h), panel.max) };
+        // The slim panel is one row of figures: a crest behind them would run through the numbers.
+        if let Some(month) = tide::Month::new(v, self.today).filter(|_| !slim) {
+            let zone = egui::Rect::from_min_max(egui::pos2(panel.min.x, panel.min.y + figures_h), panel.max);
             // The picture is a pointer shortcut to a day; the keyboard reaches the same days through the calendar.
             let shore = calendar::pointer_only(ui, zone, ui.id().with("tide"));
             shore.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, month.describe()));
-            let pointed = tide::paint(ui, panel, zone, &month, t, !slim, self.cfg.show_decimals_in_cv);
+            let pointed = tide::paint(ui, panel, zone, &month, t, self.cfg.show_decimals_in_cv);
             if pointed.is_some() && shore.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { action = pointed.map(calendar::Action::Day); }
         }
         if slim && v.below_min {
@@ -1507,15 +1508,14 @@ impl App {
             let rect = egui::Rect::from_min_max(egui::pos2(left, panel.min.y), egui::pos2(if closing { inner.max.x } else { left + first - SP2 }, panel.min.y + figures_h));
             let p = ui.painter().with_clip_rect(rect.expand2(Vec2::new(2.0, 0.0)));
             let caption = ts(CAPTION).resolve(ui.style());
-            let ground = if slim { tint(c.ground, c.water, 0.55) } else { c.ground };
-            let label_ink = theme::legible(c.muted, ground);
+            let label_ink = theme::legible(c.muted, c.ground);
             let name = p.layout_no_wrap((*label).to_string(), caption.clone(), label_ink);
             let size = match (slim, closing) { (true, false) => 15.0, (true, true) => 17.0, (false, false) => 19.0, (false, true) => 28.0 };
             let room = if slim { (rect.width() - name.size().x - SP2).min(rect.width() * 0.62) } else { rect.width() };
-            let mut job = egui::text::LayoutJob::simple_singleline(money(*value, true), theme::wide(size), theme::legible(*color, ground));
+            let mut job = egui::text::LayoutJob::simple_singleline(money(*value, true), theme::wide(size), theme::legible(*color, c.ground));
             job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
             let amount = p.layout_job(job);
-            let ink = theme::legible(*color, ground);
+            let ink = theme::legible(*color, c.ground);
             // Align visible ink, including glyphs whose bearings extend past the logical advance.
             let amount_x = if closing { rect.max.x - amount.mesh_bounds.max.x - 1.0 } else if slim { rect.min.x + name.size().x + SP2 } else { rect.min.x };
             if slim {

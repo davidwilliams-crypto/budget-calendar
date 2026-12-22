@@ -24,10 +24,10 @@ foreach ($name in @('Cargo.toml', 'Cargo.lock', 'budget-core/Cargo.toml', 'budge
 Write-Fixture 'budget-gui/Cargo.toml' "[package]`nname = `"budget-gui`"`nversion = `"0.8.0`"`n"
 $runtime = @('package.json', 'README.md', 'ENGINE-CONTRACT.md', 'SERVER-CONTRACT.md', 'server/DEPLOYMENT.md', 'Dockerfile', '.dockerignore',
     'public/index.html', 'public/app.mjs', 'public/sw.js', 'public/manifest.webmanifest', 'public/styles.css',
-    'public/icon-192.png', 'public/icon-512.png', 'server/start.mjs', 'server/server.mjs')
+    'public/icon-192.png', 'public/icon-512.png', 'public/fixture.woff2', 'public/fixture-license.txt', 'server/start.mjs', 'server/server.mjs')
 foreach ($name in $runtime) { Write-Fixture "budget-mobile/$name" "generated fixture $name" }
 [IO.File]::WriteAllBytes((Join-Path $fixture 'budget-mobile/public/budget_engine.wasm'), [byte[]](0,97,115,109,1,0,0,0))
-$worker = "const CACHE='budget-household-0';`nconst SHELL=['./','./index.html','./app.mjs','./styles.css','./manifest.webmanifest','./icon-192.png','./icon-512.png','./budget_engine.wasm'];`n"
+$worker = "const CACHE='budget-household-0';`nconst SHELL=['./','./index.html','./app.mjs','./styles.css','./manifest.webmanifest','./icon-192.png','./icon-512.png','./fixture.woff2','./budget_engine.wasm'];`n"
 Write-Fixture 'budget-mobile/public/sw.js' $worker
 foreach ($name in @('public/household.bgt', 'public/cached-budget.json', 'public/database.sqlite', 'public/.env',
     'public/data/private.mjs', 'public/private/recovery.mjs', 'public/node_modules/library.mjs',
@@ -83,5 +83,8 @@ $ignore = [IO.File]::ReadAllText((Join-Path $root 'budget-mobile/.dockerignore')
 Assert-True ($docker -notmatch '(?m)^COPY\s+\.\s' -and $docker -notmatch '(?m)^RUN.*npm (install|ci)' ) 'Docker must copy explicit runtime files with no external install.'
 Assert-True ($docker -match 'BUDGET_DATA_DIR=/data' -and $docker -match 'USER node') 'Docker must use a private persistent path and non-root user.'
 Assert-True ($ignore -match '(?m)^\*\*\s*$' -and $ignore -notmatch '!public/\*\.json') 'Docker context must deny all by default and exclude private JSON.'
+foreach ($extension in @(Get-ChildItem -LiteralPath (Join-Path $root 'budget-mobile/public') -File | ForEach-Object Extension | Sort-Object -Unique)) {
+    Assert-True ($ignore.Contains("!public/*$extension") -and $docker.Contains("public/*$extension ")) "The container image would miss the $extension files of the phone app."
+}
 Write-Host "11 mobile package checks passed. Generated fixtures retained at $fixture"
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.15.0] - 2026-12-21
+
+A new look for the Windows app and the phone app, drawn from the idea that a budget calendar is a tide table.
+
+- **Your balance is a water level.** A panel above the Windows calendar and on the phone's Today shows the money in the account day by day: it rises on payday, falls with each bill and turns red below zero. The days ahead are paler, and the lowest day is marked. Point at the water, or draw a finger along it, to read any day.
+- **Water behind the phone's calendar.** Each week shows how full the account is, so a thin week stands out before you open a day.
+- **Colours that mean something.** Amber is today and nothing else. Green is money in. Red is trouble only: ordinary bills are now plain ink with a minus sign. On Windows, past days recede and the days ahead are bright. Budget colours you chose yourself are kept.
+- **New lettering.** Both apps carry their own typeface, Archivo, with a wide cut for months and balances. All figures have the same width, so amounts line up.
+- **Coming up shows what is left.** Each day in the phone's list has the balance after its bills, and paydays carry a green bar.
+- **Quieter Windows screens.** Payments has one row for search, the All, Active, Ended and Disabled choice and sorting. Dialogs share one style of field, button and title, and the page behind an open dialog dims completely.
+- **Plainer words.** Slogans and strings of dots are gone, and pages are named for what they hold.
+- **Readable in light and dark.** Automatic checks measure text contrast on the phone's screens, including the calendar numbers over the water.
+
 ## [0.14.0] - 2026-12-21
 
 A full review of the Windows app, the phone app, the sync service and the shared calculations. It also brings back the fixes from 0.11.3 to 0.11.6, which 0.12.0 and 0.13.0 were built without.

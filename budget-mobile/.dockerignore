@@ -11,6 +11,8 @@
 !public/*.webmanifest
 !public/*.png
 !public/*.wasm
+!public/*.woff2
+!public/*.txt
 # Defense in depth: never admit runtime/private directories or user budgets.
 **/node_modules/**
 **/data/**

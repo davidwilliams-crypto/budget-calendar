@@ -15,7 +15,7 @@ Set-StrictMode -Version Latest
 if ([string]::IsNullOrWhiteSpace($PublicDirectory)) { $PublicDirectory = Join-Path $PSScriptRoot '../budget-mobile/public' }
 $public = [IO.Path]::GetFullPath($PublicDirectory)
 $workerPath = Join-Path $public 'sw.js'
-$runtime = @('.mjs', '.js', '.html', '.css', '.webmanifest', '.png', '.wasm')
+$runtime = @('.mjs', '.js', '.html', '.css', '.webmanifest', '.png', '.wasm', '.woff2')
 $text = @('.mjs', '.js', '.html', '.css', '.webmanifest')
 $cacheLine = "(?m)^const CACHE='budget-household-[^']*';"
 $latin1 = [Text.Encoding]::GetEncoding(28591)

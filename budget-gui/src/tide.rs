@@ -81,16 +81,14 @@ fn floor_at(panel: Rect, x: f32) -> f32 {
     panel.max.y - (r - (r * r - into * into).sqrt())
 }
 
-/// Fills `zone`, the lower part of `panel`, with the month's water. With `detail` the lowest day and
-/// today are named on it. Returns the day under the pointer.
-pub fn paint(ui: &Ui, panel: Rect, zone: Rect, month: &Month, t: &Tokens, detail: bool, decimals: bool) -> Option<i32> {
+/// Fills `zone`, the lower part of `panel`, with the month's water, and names the lowest day and
+/// today on it. Returns the day under the pointer.
+pub fn paint(ui: &Ui, panel: Rect, zone: Rect, month: &Month, t: &Tokens, decimals: bool) -> Option<i32> {
     let p = ui.painter().with_clip_rect(panel.intersect(ui.clip_rect()));
     let c = &t.tide;
     let slots = month.slots() as f32;
     let slot_w = panel.width() / slots;
     let crest_at = |x: f32| zone.max.y - month.level((x - panel.min.x) / slot_w) * zone.height();
-    // Behind the slim row's figures the water is held back, so every figure keeps its contrast.
-    let fill = |colour: Color32| if detail { colour } else { theme::tint(c.ground, colour, 0.55) };
     let steps = (panel.width() / 2.0).ceil().max(1.0) as usize;
     let mut water = Mesh::default();
     let (mut settled, mut ahead) = (Vec::new(), Vec::new());
@@ -103,7 +101,7 @@ pub fn paint(ui: &Ui, panel: Rect, zone: Rect, month: &Month, t: &Tokens, detail
             let next = panel.min.x + panel.width() * (i + 1) as f32 / steps as f32;
             let next_floor = floor_at(panel, next);
             let slot = (((x + next) / 2.0 - panel.min.x) / slot_w) as usize;
-            let colour = fill(if month.value(slot.min(month.slots() - 1)) < 0.0 { c.aground } else if x < shore { c.water } else { c.ahead });
+            let colour = if month.value(slot.min(month.slots() - 1)) < 0.0 { c.aground } else if x < shore { c.water } else { c.ahead };
             let base = water.vertices.len() as u32;
             for (x, y) in [(x, y), (next, crest_at(next).min(next_floor)), (next, next_floor), (x, floor)] { water.colored_vertex(Pos2::new(x, y), colour); }
             water.add_triangle(base, base + 1, base + 2);
@@ -113,7 +111,7 @@ pub fn paint(ui: &Ui, panel: Rect, zone: Rect, month: &Month, t: &Tokens, detail
         if x >= shore - panel.width() / steps as f32 { ahead.push(Pos2::new(x, y)); }
     }
     p.add(Shape::mesh(water));
-    let line = |points: Vec<Pos2>, k: f32| if points.len() > 1 { p.add(Shape::line(points, Stroke::new(if detail { 2.0_f32 } else { 1.5 }, theme::tint(c.ground, c.crest, if detail { k } else { k * 0.6 })))); };
+    let line = |points: Vec<Pos2>, k: f32| if points.len() > 1 { p.add(Shape::line(points, Stroke::new(2.0_f32, theme::tint(c.ground, c.crest, k)))); };
     line(ahead, 0.6);
     line(settled, 1.0);
     if month.scale.0 < 0.0 {
@@ -123,13 +121,9 @@ pub fn paint(ui: &Ui, panel: Rect, zone: Rect, month: &Month, t: &Tokens, detail
     let centre = |day: usize| panel.min.x + slot_w * (day as f32 + 1.5);
     let lamp = |x: f32| {
         let at = Pos2::new(x, crest_at(x));
-        p.circle_filled(at, if detail { 7.0 } else { 5.0 }, c.ground);
-        p.circle_filled(at, if detail { 5.0 } else { 3.5 }, t.today);
+        p.circle_filled(at, 7.0, c.ground);
+        p.circle_filled(at, 5.0, t.today);
     };
-    if !detail {
-        if let Some(day) = month.today { lamp(centre(day)); }
-        return None;
-    }
     let pointed = ui.rect_contains_pointer(zone).then(|| ui.ctx().pointer_latest_pos()).flatten()
         .map(|pos| (((pos.x - panel.min.x) / slot_w) as usize).clamp(1, month.days.len()) - 1);
     let figure = |day: usize| money(balance_display(month.days[day].value, decimals), decimals);
@@ -251,17 +245,14 @@ mod tests {
     }
 
     #[test]
-    fn figures_on_the_panel_meet_aa_on_the_ground_and_on_the_water_behind_them() {
+    fn figures_on_the_panel_meet_aa_on_its_ground() {
         let cfg = budget_core::config::BudgetConfig::default();
         for dark in [false, true] {
             let t = Tokens::new(&cfg.colors, dark);
             let c = &t.tide;
-            let slim = |colour| theme::tint(c.ground, colour, 0.55);
-            for (place, bg) in [("ground", c.ground), ("slim water", slim(c.water)), ("slim water ahead", slim(c.ahead))] {
-                for (name, ink) in [("ink", c.ink), ("muted", c.muted), ("money in", c.money_in), ("trouble", c.trouble)] {
-                    let ratio = theme::contrast(theme::legible(ink, bg), bg);
-                    assert!(ratio >= 4.5, "{name} on the {place}, dark {dark}: {ratio:.2}:1");
-                }
+            for (name, ink) in [("ink", c.ink), ("muted", c.muted), ("money in", c.money_in), ("trouble", c.trouble)] {
+                let ratio = theme::contrast(theme::legible(ink, c.ground), c.ground);
+                assert!(ratio >= 4.5, "{name}, dark {dark}: {ratio:.2}:1");
             }
         }
     }
